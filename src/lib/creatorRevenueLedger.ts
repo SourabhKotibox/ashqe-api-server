@@ -25,16 +25,19 @@ import {
   isSameParty,
   normalizeRateInr,
   presentMoney,
+  presentSummary,
   ratePaisePerHour,
   sessionCapSeconds,
 } from './creatorRevenue';
 
 export class RevenueValidationError extends Error {
   statusCode: number;
-  constructor(message: string, statusCode = 400) {
+  details?: unknown;
+  constructor(message: string, statusCode = 400, details?: unknown) {
     super(message);
     this.name = 'RevenueValidationError';
     this.statusCode = statusCode;
+    this.details = details;
   }
 }
 
@@ -170,7 +173,7 @@ export async function getRateAt(when: Date, creatorId?: string | Types.ObjectId 
   const ownerId = creatorId ? asId(creatorId) : null;
   if (ownerId) {
     const override = await latestRate({ creatorId: ownerId }, when);
-    if (override) return toResolved(override, 'override');
+    if (override && !override.useDefault) return toResolved(override, 'override');
   }
   const fallback = await latestRate({ creatorId: null }, when);
   return toResolved(fallback, 'default');
@@ -182,6 +185,7 @@ async function insertRate(input: {
   note?: string;
   setBy: Types.ObjectId;
   effectiveFrom: Date;
+  useDefault?: boolean;
 }) {
   let effectiveFrom = input.effectiveFrom;
   for (let attempt = 0; attempt < 3; attempt += 1) {
@@ -189,6 +193,7 @@ async function insertRate(input: {
       return await CreatorRevenueRateModel.create({
         creatorId: input.creatorId,
         opening: false,
+        useDefault: !!input.useDefault,
         rateInrPerHour: input.rateInrPerHour,
         effectiveFrom,
         setBy: input.setBy,
@@ -224,6 +229,13 @@ export async function setWatchHourRate(input: {
   await ensureOpeningRate();
   return insertRate({ ...change, creatorId: null });
 }
+
+const rateObject = (rate: ResolvedRate) => ({
+  currency: REVENUE_CURRENCY,
+  rateInrPerHour: rate.rateInrPerHour,
+  effectiveFrom: rate.effectiveFrom,
+  source: rate.source,
+});
 
 /** Append this creator's own rate. Later default changes do not apply to them. */
 export async function setCreatorWatchHourRate(input: {
@@ -295,15 +307,249 @@ export async function getCreatorRatePayload(creatorId: string) {
   };
 }
 
+export type CreatorRateItem = {
+  creatorId: string;
+  name: string;
+  email: string;
+  ratePerHour: number | null;
+  effectiveRatePerHour: number;
+  usesDefault: boolean;
+  updatedAt: string | null;
+};
+
+const toRateItem = (
+  creator: { _id: Types.ObjectId; name?: string; email?: string },
+  rate: {
+    rateInrPerHour: number;
+    rateSource: 'default' | 'override';
+    updatedAt: Date | null;
+  }
+): CreatorRateItem => ({
+  creatorId: String(creator._id),
+  name: creator.name || '',
+  email: creator.email || '',
+  ratePerHour: rate.rateSource === 'override' ? rate.rateInrPerHour : null,
+  effectiveRatePerHour: rate.rateInrPerHour,
+  usesDefault: rate.rateSource === 'default',
+  updatedAt: rate.updatedAt ? new Date(rate.updatedAt).toISOString() : null,
+});
+
+async function requireInfluencer(creatorIdRaw: string) {
+  const creatorId = asId(creatorIdRaw);
+  if (!creatorId) throw new RevenueValidationError('Invalid creatorId');
+  const creator = await AdminUserModel.findById(creatorId).select('name email role isActive').lean();
+  if (!creator || !creator.isActive || creator.role !== 'influencer') {
+    throw new RevenueValidationError('Creator not found', 404);
+  }
+  return creator;
+}
+
+function parseOptionalRate(value: unknown): { ok: true; rate: number | null } | { ok: false } {
+  if (value === null) return { ok: true, rate: null };
+  const rate = normalizeRateInr(value);
+  if (rate == null) return { ok: false };
+  return { ok: true, rate };
+}
+
+export async function getRevenueSettings() {
+  const current = await getRateAt(new Date());
+  return {
+    defaultRatePerHour: current.rateInrPerHour,
+    currency: REVENUE_CURRENCY as typeof REVENUE_CURRENCY,
+  };
+}
+
+export async function putRevenueSettings(input: { defaultRatePerHour: unknown; setBy: string; now?: Date }) {
+  const rate = normalizeRateInr(input.defaultRatePerHour);
+  if (rate == null) {
+    throw new RevenueValidationError('defaultRatePerHour must be a number >= 0 with at most 2 decimal places');
+  }
+  await setWatchHourRate({ rateInrPerHour: rate, setBy: input.setBy, now: input.now });
+  return getRevenueSettings();
+}
+
+export async function getCreatorRateItem(creatorId: string): Promise<CreatorRateItem> {
+  const creator = await requireInfluencer(creatorId);
+  const rateFor = await resolveCurrentRates([creator._id as Types.ObjectId]);
+  return toRateItem(creator, rateFor(String(creator._id)));
+}
+
+export async function listCreatorRateItems(input: { page: number; limit: number; search?: string | null }) {
+  const search = String(input.search || '').trim().slice(0, 80);
+  const filter: Record<string, unknown> = { role: 'influencer', isActive: true };
+  if (search) {
+    const pattern = search.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const rx = new RegExp(pattern, 'i');
+    filter.$or = [{ name: rx }, { email: rx }];
+  }
+  const total = await AdminUserModel.countDocuments(filter);
+  const rows = total
+    ? await AdminUserModel.find(filter)
+      .sort({ name: 1, _id: 1 })
+      .skip((input.page - 1) * input.limit)
+      .limit(input.limit)
+      .select('name email')
+      .lean()
+    : [];
+  const rateFor = await resolveCurrentRates(rows.map((row) => row._id as Types.ObjectId));
+  return {
+    items: rows.map((row) => toRateItem(row, rateFor(String(row._id)))),
+    total,
+    page: input.page,
+    limit: input.limit,
+  };
+}
+
+async function writeCreatorRate(input: {
+  creatorId: Types.ObjectId;
+  ratePerHour: number | null;
+  setBy: Types.ObjectId;
+  effectiveFrom: Date;
+}) {
+  if (input.ratePerHour == null) {
+    const fallback = await getRateAt(input.effectiveFrom);
+    await insertRate({
+      creatorId: input.creatorId,
+      rateInrPerHour: fallback.rateInrPerHour,
+      setBy: input.setBy,
+      effectiveFrom: input.effectiveFrom,
+      useDefault: true,
+      note: 'Reverted to the default rate',
+    });
+    return;
+  }
+  await insertRate({
+    creatorId: input.creatorId,
+    rateInrPerHour: input.ratePerHour,
+    setBy: input.setBy,
+    effectiveFrom: input.effectiveFrom,
+    useDefault: false,
+  });
+}
+
+export async function setCreatorRatePerHour(input: {
+  creatorId: string;
+  ratePerHour: unknown;
+  setBy: string;
+  now?: Date;
+}) {
+  const parsed = parseOptionalRate(input.ratePerHour);
+  if (!parsed.ok) {
+    throw new RevenueValidationError('ratePerHour must be a number >= 0 with at most 2 decimal places, or null to use the default');
+  }
+  const setBy = asId(input.setBy);
+  if (!setBy) throw new RevenueValidationError('A signed-in admin is required to set the rate');
+  const creator = await requireInfluencer(input.creatorId);
+  await ensureOpeningRate();
+  await writeCreatorRate({
+    creatorId: creator._id as Types.ObjectId,
+    ratePerHour: parsed.rate,
+    setBy,
+    effectiveFrom: input.now ?? new Date(),
+  });
+  return getCreatorRateItem(String(creator._id));
+}
+
+export async function setCreatorRatesBulk(input: {
+  creatorIds: string[];
+  ratePerHour: unknown;
+  setBy: string;
+  now?: Date;
+}) {
+  if (!Array.isArray(input.creatorIds) || input.creatorIds.length < 1 || input.creatorIds.length > 200) {
+    throw new RevenueValidationError('creatorIds must contain 1 to 200 creators');
+  }
+  const parsed = parseOptionalRate(input.ratePerHour);
+  if (!parsed.ok) {
+    throw new RevenueValidationError('ratePerHour must be a number >= 0 with at most 2 decimal places, or null to use the default');
+  }
+  const setBy = asId(input.setBy);
+  if (!setBy) throw new RevenueValidationError('A signed-in admin is required to set the rate');
+  const uniqueIds = [...new Set(input.creatorIds.map((id) => String(id || '').trim()).filter(Boolean))];
+  if (!uniqueIds.length) throw new RevenueValidationError('creatorIds must contain 1 to 200 creators');
+  const creators = [];
+  for (const creatorId of uniqueIds) {
+    try {
+      creators.push(await requireInfluencer(creatorId));
+    } catch (error) {
+      if (error instanceof RevenueValidationError) {
+        throw new RevenueValidationError(`Creator not found: ${creatorId}`, 400);
+      }
+      throw error;
+    }
+  }
+  await ensureOpeningRate();
+  const effectiveFrom = input.now ?? new Date();
+  for (const creator of creators) {
+    await writeCreatorRate({
+      creatorId: creator._id as Types.ObjectId,
+      ratePerHour: parsed.rate,
+      setBy,
+      effectiveFrom,
+    });
+  }
+  return { updated: creators.length };
+}
+
+export async function getCreatorRateHistory(creatorId: string) {
+  const creator = await requireInfluencer(creatorId);
+  const rows = await CreatorRevenueRateModel.find({ creatorId: creator._id })
+    .sort({ effectiveFrom: -1 })
+    .populate('setBy', 'name email')
+    .lean();
+  return {
+    items: rows.map((row) => {
+      const setter = row.setBy as { name?: string; email?: string } | null;
+      return {
+        ratePerHour: row.useDefault ? null : row.rateInrPerHour,
+        effectiveFrom: row.effectiveFrom,
+        changedBy: setter?.name || setter?.email || null,
+      };
+    }),
+  };
+}
+
+export async function getCreatorSelfRate(creatorId: string) {
+  const [item, payload] = await Promise.all([
+    getCreatorRateItem(creatorId),
+    getCreatorRatePayload(creatorId),
+  ]);
+  return {
+    ratePerHour: item.ratePerHour,
+    effectiveRatePerHour: item.effectiveRatePerHour,
+    usesDefault: item.usesDefault,
+    rateInrPerHour: item.effectiveRatePerHour,
+    source: item.usesDefault ? 'default' as const : 'override' as const,
+    currency: payload.currency,
+    effectiveFrom: payload.effectiveFrom,
+    ratePolicy: payload.ratePolicy,
+    history: payload.history,
+  };
+}
+
 export async function resolveCurrentRates(creatorIds: Types.ObjectId[], now = new Date()) {
   await ensureOpeningRate();
   const [fallback, overrides] = await Promise.all([
     latestRate({ creatorId: null }, now),
     creatorIds.length
-      ? CreatorRevenueRateModel.aggregate<{ _id: Types.ObjectId; rateInrPerHour: number; effectiveFrom: Date }>([
+      ? CreatorRevenueRateModel.aggregate<{
+        _id: Types.ObjectId;
+        rateInrPerHour: number;
+        effectiveFrom: Date;
+        useDefault?: boolean;
+        updatedAt?: Date;
+      }>([
         { $match: { creatorId: { $in: creatorIds }, effectiveFrom: { $lte: now } } },
         { $sort: { effectiveFrom: -1 } },
-        { $group: { _id: '$creatorId', rateInrPerHour: { $first: '$rateInrPerHour' }, effectiveFrom: { $first: '$effectiveFrom' } } },
+        {
+          $group: {
+            _id: '$creatorId',
+            rateInrPerHour: { $first: '$rateInrPerHour' },
+            effectiveFrom: { $first: '$effectiveFrom' },
+            useDefault: { $first: '$useDefault' },
+            updatedAt: { $first: '$updatedAt' },
+          },
+        },
       ])
       : Promise.resolve([]),
   ]);
@@ -311,13 +557,19 @@ export async function resolveCurrentRates(creatorIds: Types.ObjectId[], now = ne
   const fallbackRate = toResolved(fallback, 'default');
   return (creatorId: string) => {
     const own = byCreator.get(creatorId);
-    if (own) {
-      return { rateInrPerHour: own.rateInrPerHour, rateEffectiveFrom: own.effectiveFrom, rateSource: 'override' as const };
+    if (own && !own.useDefault) {
+      return {
+        rateInrPerHour: own.rateInrPerHour,
+        rateEffectiveFrom: own.effectiveFrom,
+        rateSource: 'override' as const,
+        updatedAt: own.updatedAt || own.effectiveFrom,
+      };
     }
     return {
       rateInrPerHour: fallbackRate.rateInrPerHour,
       rateEffectiveFrom: fallbackRate.effectiveFrom,
       rateSource: 'default' as const,
+      updatedAt: own?.updatedAt || own?.effectiveFrom || null,
     };
   };
 }
@@ -874,14 +1126,9 @@ export async function creatorRevenueSummary(creatorId: string, period: RevenuePe
     currency: REVENUE_CURRENCY,
     timezone: REVENUE_TIMEZONE,
     period,
-    rate: {
-      currency: REVENUE_CURRENCY,
-      rateInrPerHour: rate.rateInrPerHour,
-      effectiveFrom: rate.effectiveFrom,
-      source: rate.source,
-    },
+    rate: rateObject(rate),
     ratePolicy: RATE_POLICY,
-    ...presentMoney(row.watchSeconds || 0, row.earningUnits || 0),
+    ...presentSummary(row.watchSeconds || 0, row.earningUnits || 0, rate.rateInrPerHour),
     titleCount: titleIds.length,
   };
 }
@@ -889,12 +1136,22 @@ export async function creatorRevenueSummary(creatorId: string, period: RevenuePe
 export async function creatorRevenueTitles(creatorId: string, period: RevenuePeriod, page: number, limit: number) {
   const ownerId = asId(creatorId);
   if (!ownerId) throw new RevenueValidationError('Invalid creator');
-  const titles = nestTitles(await groupedTitles({ creatorId: ownerId, ...dayMatch(period) }));
+  const [grouped, rate] = await Promise.all([
+    groupedTitles({ creatorId: ownerId, ...dayMatch(period) }),
+    getRateAt(new Date(), ownerId),
+  ]);
+  const titles = nestTitles(grouped);
   const skip = (page - 1) * limit;
   return {
     currency: REVENUE_CURRENCY,
     timezone: REVENUE_TIMEZONE,
     period,
+    rate: rateObject(rate),
+    ...presentSummary(
+      grouped.reduce((sum, row) => sum + (row.watchSeconds || 0), 0),
+      grouped.reduce((sum, row) => sum + (row.earningUnits || 0), 0),
+      rate.rateInrPerHour
+    ),
     items: titles.slice(skip, skip + limit),
     pagination: {
       total: titles.length,
@@ -908,15 +1165,24 @@ export async function creatorRevenueTitles(creatorId: string, period: RevenuePer
 export async function creatorRevenueSeries(creatorId: string, period: RevenuePeriod) {
   const ownerId = asId(creatorId);
   if (!ownerId) throw new RevenueValidationError('Invalid creator');
-  const rows = await CreatorRevenueDailyModel.aggregate<{ _id: string; watchSeconds: number; earningUnits: number }>([
-    { $match: { creatorId: ownerId, ...dayMatch(period) } },
-    { $group: { _id: '$day', watchSeconds: { $sum: '$watchSeconds' }, earningUnits: { $sum: '$earningUnits' } } },
-    { $sort: { _id: 1 } },
+  const [rows, rate] = await Promise.all([
+    CreatorRevenueDailyModel.aggregate<{ _id: string; watchSeconds: number; earningUnits: number }>([
+      { $match: { creatorId: ownerId, ...dayMatch(period) } },
+      { $group: { _id: '$day', watchSeconds: { $sum: '$watchSeconds' }, earningUnits: { $sum: '$earningUnits' } } },
+      { $sort: { _id: 1 } },
+    ]),
+    getRateAt(new Date(), ownerId),
   ]);
   return {
     currency: REVENUE_CURRENCY,
     timezone: REVENUE_TIMEZONE,
     period,
+    rate: rateObject(rate),
+    ...presentSummary(
+      rows.reduce((sum, row) => sum + (row.watchSeconds || 0), 0),
+      rows.reduce((sum, row) => sum + (row.earningUnits || 0), 0),
+      rate.rateInrPerHour
+    ),
     points: buildDailySeries(
       rows.map((row) => ({ day: row._id, watchSeconds: row.watchSeconds, earningUnits: row.earningUnits })),
       period
@@ -976,17 +1242,22 @@ export async function adminRevenueOverview(input: {
     timezone: REVENUE_TIMEZONE,
     period: input.period,
     totals: {
-      ...presentMoney(totals.watchSeconds, totals.earningUnits),
+      ...presentSummary(totals.watchSeconds, totals.earningUnits, (await getRateAt(new Date())).rateInrPerHour),
       creatorCount: creators.length,
     },
     creators: pageRows.map((row) => {
       const user = usersById.get(String(row._id));
+      const rate = rateFor(String(row._id));
+      const money = presentMoney(row.watchSeconds || 0, row.earningUnits || 0);
       return {
         creatorId: String(row._id),
         name: user?.name || 'Unknown',
         email: user?.email || '',
-        ...rateFor(String(row._id)),
-        ...presentMoney(row.watchSeconds || 0, row.earningUnits || 0),
+        ...rate,
+        ratePerHour: rate.rateInrPerHour,
+        ...money,
+        totalWatchHours: money.watchHours,
+        totalEarningsInr: money.earningsInr,
         titles: nestTitles(titlesByCreator.get(String(row._id)) || []),
       };
     }),

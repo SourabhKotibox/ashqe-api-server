@@ -258,7 +258,8 @@ export const requireCreatorReviewer = (action: 'canView' | 'canEdit' = 'canView'
 /**
  * Creator revenue admin.
  * Viewing is open to superadmin, admin, or creatorRevenue.canView / canEdit.
- * Changing a rate is open to superadmin or creatorRevenue.canEdit only.
+ * Changing a rate is open to superadmin, admin, or creatorRevenue.canEdit.
+ * Influencers are never included, even when the flag is on.
  * Influencer accounts are always rejected, even if that flag is turned on, so a creator
  * cannot open the cross-creator overview or edit any rate.
  */
@@ -283,7 +284,7 @@ export const requireCreatorRevenueAccess = (action: 'canView' | 'canEdit') => {
       const perms = (user.modulePermissions as any)?.creatorRevenue;
       const allowed = action === 'canView'
         ? user.role === 'superadmin' || user.role === 'admin' || !!perms?.canView || !!perms?.canEdit
-        : user.role === 'superadmin' || !!perms?.canEdit;
+        : user.role === 'superadmin' || user.role === 'admin' || !!perms?.canEdit;
       if (!allowed) {
         return reply.status(403).send({ success: false, error: `Forbidden — creatorRevenue.${action} permission required` });
       }
@@ -296,6 +297,37 @@ export const requireCreatorRevenueAccess = (action: 'canView' | 'canEdit') => {
       return reply.status(500).send({ success: false, error: 'Internal Server Error' });
     }
   };
+};
+
+/**
+ * Platform admin routes for creator revenue rates.
+ * Only the admin and superadmin roles. A moderator with creatorRevenue.canEdit
+ * and an influencer are rejected.
+ */
+export const requirePlatformAdmin = async (request: FastifyRequest, reply: FastifyReply) => {
+  try {
+    await request.jwtVerify();
+    const decodedUser = request.user as { id: string; role: string };
+    if (!decodedUser || !decodedUser.id) {
+      return reply.status(401).send({ success: false, error: 'Unauthorized — valid Bearer token required' });
+    }
+
+    const user = await AdminUserModel.findById(decodedUser.id).lean();
+    if (!user || !user.isActive) {
+      return reply.status(401).send({ success: false, error: 'Unauthorized — Account is inactive or deleted' });
+    }
+
+    if (user.role !== 'admin' && user.role !== 'superadmin') {
+      return reply.status(403).send({ success: false, error: 'Forbidden — admin or superadmin role required' });
+    }
+
+    (request as any).adminUser = user;
+  } catch (err: any) {
+    if (err.statusCode === 401 || err.code === 'FST_JWT_NO_AUTHORIZATION_IN_HEADER' || err.code === 'FAST_JWT_EXPIRED') {
+      return reply.status(401).send({ success: false, error: 'Unauthorized — valid Bearer token required' });
+    }
+    return reply.status(500).send({ success: false, error: 'Internal Server Error' });
+  }
 };
 
 /**

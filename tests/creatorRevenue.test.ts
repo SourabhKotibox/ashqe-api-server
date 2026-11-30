@@ -133,6 +133,54 @@ describe('creator revenue math and rules', () => {
     );
   });
 
+  test('a full hour of media time is credited when it fits in twice the wall clock', () => {
+    assert.deepEqual(
+      decidePlaybackCredit({
+        playedSeconds: 3600,
+        wallElapsedSeconds: 3600,
+        anchorWithoutWall: false,
+        sessionCreditedSeconds: 0,
+        dayCreditedSeconds: 0,
+        sessionCap: 8 * 3600,
+        dailyCap: 8 * 3600,
+      }),
+      { creditedSeconds: 3600, reason: 'credited' }
+    );
+    assert.deepEqual(
+      decidePlaybackCredit({
+        playedSeconds: 3600,
+        wallElapsedSeconds: 1800,
+        anchorWithoutWall: false,
+        sessionCreditedSeconds: 0,
+        dayCreditedSeconds: 0,
+        sessionCap: 8 * 3600,
+        dailyCap: 8 * 3600,
+      }),
+      { creditedSeconds: 3600, reason: 'credited' }
+    );
+    assert.equal(
+      decidePlaybackCredit({
+        playedSeconds: 3600,
+        wallElapsedSeconds: 10,
+        anchorWithoutWall: false,
+        sessionCreditedSeconds: 0,
+        dayCreditedSeconds: 0,
+        sessionCap: 8 * 3600,
+        dailyCap: 8 * 3600,
+      }).reason,
+      'impossible_delta'
+    );
+    assert.equal(amountPaiseFromUnits(earningUnitsFor(3600, 5)), 500);
+    assert.equal(amountPaiseFromUnits(earningUnitsFor(7200, 5)), 1000);
+    assert.equal(presentMoney(3600, earningUnitsFor(3600, 2)).amountInr, 2);
+    assert.equal(presentMoney(3600, earningUnitsFor(3600, 10)).amountInr, 10);
+    assert.equal(presentMoney(3600, earningUnitsFor(3600, 12)).amountInr, 12);
+    const mixed = earningUnitsFor(3600, 5) + earningUnitsFor(3600, 10);
+    assert.equal(presentMoney(7200, mixed).amountInr, 15);
+    assert.equal(presentMoney(7200, mixed).creditedRateInrPerHour, 7.5);
+    assert.equal(presentMoney(0, 0).creditedRateInrPerHour, null);
+  });
+
   test('caps follow catalog duration and reject the creator matching their own viewer', () => {
     assert.equal(sessionCapSeconds(60), 60);
     assert.equal(sessionCapSeconds(null), REVENUE_LIMITS.sessionCapFallbackSeconds);
@@ -690,10 +738,13 @@ describe('creator revenue ledger and API', { concurrency: 1, timeout: 300000 }, 
     assert.equal(modUpdated.data.currency, 'INR');
     assert.match(modUpdated.data.ratePolicy, /does not rewrite/i);
 
-    const staffDefault = await call('PUT', '/api/admin/creator-revenue/rate', staffAdminToken, { rateInrPerHour: 8 });
-    assert.equal(staffDefault.statusCode, 403);
-    const staffCreatorRate = await call('PUT', `/api/admin/creator-revenue/creators/${creatorAId}/rate`, staffAdminToken, { rateInrPerHour: 8 });
-    assert.equal(staffCreatorRate.statusCode, 403);
+    const staffDefault = await bodyOf(await call('PUT', '/api/admin/creator-revenue/rate', staffAdminToken, { rateInrPerHour: 8 }));
+    assert.equal(staffDefault.success, true);
+    assert.equal(staffDefault.data.rateInrPerHour, 8);
+    const staffCreatorRate = await bodyOf(await call('PUT', `/api/admin/creator-revenue/creators/${creatorAId}/rate`, staffAdminToken, { rateInrPerHour: 8 }));
+    assert.equal(staffCreatorRate.success, true);
+    assert.equal(staffCreatorRate.data.rateInrPerHour, 8);
+    assert.equal(staffCreatorRate.data.source, 'override');
     const creatorOwnRate = await call('PUT', `/api/admin/creator-revenue/creators/${creatorAId}/rate`, creatorAToken, { rateInrPerHour: 9 });
     assert.equal(creatorOwnRate.statusCode, 403);
     const badRate = await call('PUT', '/api/admin/creator-revenue/rate', adminToken, { rateInrPerHour: 5.555 });
@@ -710,7 +761,7 @@ describe('creator revenue ledger and API', { concurrency: 1, timeout: 300000 }, 
     assert.equal(creatorRateSet.data.creatorId, creatorAId);
     assert.equal(creatorRateSet.data.rateInrPerHour, 11);
     assert.equal(creatorRateSet.data.source, 'override');
-    assert.equal(creatorRateSet.data.defaultRate.rateInrPerHour, 6);
+    assert.equal(creatorRateSet.data.defaultRate.rateInrPerHour, 8);
     assert.equal(creatorRateSet.data.history[0].rateInrPerHour, 11);
     assert.equal(creatorRateSet.data.history[0].note, 'A only');
 
@@ -718,8 +769,14 @@ describe('creator revenue ledger and API', { concurrency: 1, timeout: 300000 }, 
     assert.equal(summaryARate.data.rate.rateInrPerHour, 11);
     assert.equal(summaryARate.data.rate.source, 'override');
     const summaryBRate = await bodyOf(await call('GET', '/api/creator/revenue/summary?period=all', creatorBToken));
-    assert.equal(summaryBRate.data.rate.rateInrPerHour, 6);
+    assert.equal(summaryBRate.data.rate.rateInrPerHour, 8);
     assert.equal(summaryBRate.data.rate.source, 'default');
+    const creatorSeesRate = await bodyOf(await call('GET', '/api/creator/revenue/rate', creatorAToken));
+    assert.equal(creatorSeesRate.success, true);
+    assert.equal(creatorSeesRate.data.rateInrPerHour, 11);
+    assert.equal(creatorSeesRate.data.source, 'override');
+    const creatorCannotSetOwn = await call('PUT', '/api/creator/revenue/rate', creatorAToken, { rateInrPerHour: 1 });
+    assert.equal(creatorCannotSetOwn.statusCode, 404);
 
     await AdminUserModel.updateOne(
       { _id: creatorAId },
@@ -740,7 +797,7 @@ describe('creator revenue ledger and API', { concurrency: 1, timeout: 300000 }, 
     assert.equal(onlyA.data.creators[0].rateSource, 'override');
     assert.equal(onlyA.data.totals.creatorCount, 1);
     const creatorBRow = overview.data.creators.find((row: { creatorId: string }) => row.creatorId === creatorBId);
-    assert.equal(creatorBRow.rateInrPerHour, 6);
+    assert.equal(creatorBRow.rateInrPerHour, 8);
     assert.equal(creatorBRow.rateSource, 'default');
 
     const badPeriod = await call('GET', '/api/creator/revenue/summary?period=custom', creatorAToken);
@@ -929,5 +986,242 @@ describe('creator revenue ledger and API', { concurrency: 1, timeout: 300000 }, 
     const defaultOctober = await CreatorWatchCreditModel.findOne({ idempotencyKey: `hb:${viewerId}:event-default-october` }).lean();
     assert.equal(defaultOctober?.rateInrPerHour, 9);
     assert.equal(defaultOctober?.earningUnits, earningUnitsFor(45, 9));
+  });
+
+  test('one watched hour pays that creator rate, and admins can set many rates at once', async () => {
+    await AdminUserModel.updateOne(
+      { _id: moderatorId },
+      { $set: { 'modulePermissions.creatorRevenue.canEdit': false } }
+    );
+    const creatorC = await AdminUserModel.create({
+      email: 'creator-c@ashqe.test',
+      name: 'Creator C',
+      passwordHash: await bcrypt.hash('AdminPass123!', 8),
+      role: 'influencer',
+      isActive: true,
+    });
+    const creatorCId = creatorC._id.toString();
+    const movie = await MovieModel.create({
+      title: 'Hour Scale',
+      status: 'published',
+      createdBy: creatorAId,
+      duration: 4 * 3600,
+    });
+    await setCreatorWatchHourRate({
+      creatorId: creatorAId,
+      rateInrPerHour: 5,
+      setBy: adminId,
+      now: new Date('2026-12-01T00:00:00.000Z'),
+      note: 'Rs 5 for the hour check',
+    });
+
+    const start = new Date('2026-12-02T04:30:00.000Z');
+    const anchor = await recordCreatorPlayback({
+      source: 'progress',
+      viewerUserId: viewerId,
+      contentId: movie._id.toString(),
+      positionSeconds: 0,
+      now: start,
+    });
+    assert.equal(anchor.reason, 'anchor');
+    assert.equal(anchor.creditedSeconds, 0);
+    const firstHour = await recordCreatorPlayback({
+      source: 'progress',
+      viewerUserId: viewerId,
+      contentId: movie._id.toString(),
+      positionSeconds: 3600,
+      now: new Date(start.getTime() + 3600 * 1000),
+    });
+    assert.equal(firstHour.creditedSeconds, 3600);
+
+    await setCreatorWatchHourRate({
+      creatorId: creatorAId,
+      rateInrPerHour: 10,
+      setBy: adminId,
+      now: new Date('2026-12-10T00:00:00.000Z'),
+      note: 'Rs 10 going forward',
+    });
+    const secondStart = new Date('2026-12-11T04:30:00.000Z');
+    const secondAnchor = await recordCreatorPlayback({
+      source: 'progress',
+      viewerUserId: viewerId,
+      contentId: movie._id.toString(),
+      profileId: 'hour-two',
+      positionSeconds: 0,
+      now: secondStart,
+    });
+    assert.equal(secondAnchor.creditedSeconds, 0);
+    const secondHour = await recordCreatorPlayback({
+      source: 'progress',
+      viewerUserId: viewerId,
+      contentId: movie._id.toString(),
+      profileId: 'hour-two',
+      positionSeconds: 3600,
+      now: new Date(secondStart.getTime() + 1800 * 1000),
+    });
+    assert.equal(secondHour.creditedSeconds, 3600);
+
+    const firstDaily = await CreatorRevenueDailyModel.findOne({ titleId: movie._id, day: '2026-12-02' }).lean();
+    const secondDaily = await CreatorRevenueDailyModel.findOne({ titleId: movie._id, day: '2026-12-11' }).lean();
+    assert.equal(firstDaily?.watchSeconds, 3600);
+    assert.equal(firstDaily?.earningUnits, earningUnitsFor(3600, 5));
+    assert.equal(amountPaiseFromUnits(firstDaily!.earningUnits), 500);
+    assert.equal(secondDaily?.earningUnits, earningUnitsFor(3600, 10));
+    assert.equal(amountPaiseFromUnits(secondDaily!.earningUnits), 1000);
+
+    const december = await bodyOf(await call(
+      'GET',
+      '/api/creator/revenue/summary?period=custom&from=2026-12-02&to=2026-12-11',
+      creatorAToken
+    ));
+    assert.equal(december.data.watchSeconds, 7200);
+    assert.equal(december.data.watchHours, 2);
+    assert.equal(december.data.amountInr, 15);
+    assert.equal(december.data.earningsInr, 15);
+    assert.equal(december.data.totalWatchHours, 2);
+    assert.equal(december.data.totalEarningsInr, 15);
+    assert.equal(december.data.creditedRateInrPerHour, 7.5);
+    const currentRate = await bodyOf(await call('GET', '/api/creator/revenue/rate', creatorAToken));
+    assert.equal(december.data.rate.rateInrPerHour, currentRate.data.rateInrPerHour);
+    assert.equal(december.data.rate.source, currentRate.data.source);
+    const titles = await bodyOf(await call(
+      'GET',
+      '/api/creator/revenue/titles?period=custom&from=2026-12-02&to=2026-12-11',
+      creatorAToken
+    ));
+    const hourTitle = titles.data.items.find((item: { title: string }) => item.title === 'Hour Scale');
+    assert.equal(hourTitle.amountInr, 15);
+    assert.equal(hourTitle.earningsInr, 15);
+    assert.equal(hourTitle.watchHours, 2);
+    assert.equal(titles.data.totalEarningsInr, 15);
+    assert.equal(titles.data.totalWatchHours, 2);
+    assert.equal(titles.data.rate.rateInrPerHour, currentRate.data.rateInrPerHour);
+    const analytics = await bodyOf(await call(
+      'GET',
+      '/api/creator/revenue/content?period=custom&from=2026-12-02&to=2026-12-11',
+      creatorAToken
+    ));
+    const analyticsTitle = analytics.data.items.find((item: { title: string }) => item.title === 'Hour Scale');
+    assert.equal(analytics.data.totals.amountInr, december.data.amountInr);
+    assert.equal(analytics.data.totals.watchSeconds, december.data.watchSeconds);
+    assert.equal(analytics.data.totals.totalEarningsInr, 15);
+    assert.equal(analytics.data.totals.totalWatchHours, 2);
+    assert.equal(analytics.data.totalEarningsInr, 15);
+    assert.equal(analytics.data.totalWatchHours, 2);
+    assert.equal(typeof analytics.data.ratePerHour, 'number');
+    assert.equal(analytics.data.totals.ratePerHour, analytics.data.ratePerHour);
+    assert.equal(analyticsTitle.amountInr, 15);
+    assert.equal(analyticsTitle.earningsInr, 15);
+    assert.equal(analyticsTitle.watchHours, 2);
+    assert.equal(analyticsTitle.rateInrPerHour, currentRate.data.rateInrPerHour);
+    assert.equal(analyticsTitle.ratePerHour, currentRate.data.effectiveRatePerHour);
+
+    await AdminUserModel.updateOne(
+      { _id: moderatorId },
+      { $set: { 'modulePermissions.creatorRevenue.canView': true, 'modulePermissions.creatorRevenue.canEdit': true } }
+    );
+    const creatorBlocked = await call('GET', '/api/admin/revenue-settings', creatorAToken);
+    assert.equal(creatorBlocked.statusCode, 403);
+    const moderatorBlocked = await call('PUT', '/api/admin/creators/rates/bulk', moderatorToken, {
+      creatorIds: [creatorBId],
+      ratePerHour: 1,
+    });
+    assert.equal(moderatorBlocked.statusCode, 403);
+    const missingToken = await call('GET', '/api/admin/creators/rates');
+    assert.equal(missingToken.statusCode, 401);
+
+    const beforeSettings = await bodyOf(await call('GET', '/api/admin/revenue-settings', adminToken));
+    assert.equal(beforeSettings.currency, 'INR');
+    assert.equal(beforeSettings.defaultRatePerHour, beforeSettings.data.defaultRatePerHour);
+    const negative = await call('PUT', '/api/admin/revenue-settings', staffAdminToken, { defaultRatePerHour: -1 });
+    assert.equal(negative.statusCode, 400);
+    const negativeCreator = await call('PUT', `/api/admin/creators/${creatorAId}/rate`, adminToken, { ratePerHour: -2 });
+    assert.equal(negativeCreator.statusCode, 400);
+    const stillSettings = await bodyOf(await call('GET', '/api/admin/revenue-settings', adminToken));
+    assert.equal(stillSettings.defaultRatePerHour, beforeSettings.defaultRatePerHour);
+
+    const settings = await bodyOf(await call('PUT', '/api/admin/revenue-settings', staffAdminToken, { defaultRatePerHour: 7 }));
+    assert.equal(settings.success, true);
+    assert.equal(settings.defaultRatePerHour, 7);
+    assert.equal(settings.currency, 'INR');
+    assert.equal(settings.data.defaultRatePerHour, 7);
+
+    const invalidBulk = await call('PUT', '/api/admin/creators/rates/bulk', adminToken, {
+      creatorIds: [creatorAId, creatorBId],
+      ratePerHour: 10.555,
+    });
+    assert.equal(invalidBulk.statusCode, 400);
+    const missingCreator = await call('PUT', '/api/admin/creators/rates/bulk', adminToken, {
+      creatorIds: [creatorAId, adminId],
+      ratePerHour: 4,
+    });
+    assert.equal(missingCreator.statusCode, 400);
+
+    const setA = await bodyOf(await call('PUT', `/api/admin/creators/${creatorAId}/rate`, adminToken, { ratePerHour: 2 }));
+    assert.equal(setA.creatorId, creatorAId);
+    assert.equal(setA.name, 'Creator A');
+    assert.equal(setA.ratePerHour, 2);
+    assert.equal(setA.effectiveRatePerHour, 2);
+    assert.equal(setA.usesDefault, false);
+    assert.equal(setA.data.ratePerHour, 2);
+    assert.ok(setA.updatedAt);
+
+    const bulk = await bodyOf(await call('PUT', '/api/admin/creators/rates/bulk', staffAdminToken, {
+      creatorIds: [creatorBId, creatorCId, creatorBId],
+      ratePerHour: 10,
+    }));
+    assert.equal(bulk.updated, 2);
+    assert.equal(bulk.data.updated, 2);
+    const setC = await bodyOf(await call('PUT', `/api/admin/creators/${creatorCId}/rate`, adminToken, { ratePerHour: 12 }));
+    assert.equal(setC.ratePerHour, 12);
+    assert.equal(setC.effectiveRatePerHour, 12);
+    assert.equal(setC.usesDefault, false);
+
+    const listed = await bodyOf(await call('GET', '/api/admin/creators/rates?search=creator-&page=1&limit=50', adminToken));
+    assert.equal(listed.page, 1);
+    assert.equal(listed.limit, 50);
+    assert.equal(listed.total, listed.data.total);
+    const listedA = listed.items.find((row: { creatorId: string }) => row.creatorId === creatorAId);
+    const listedB = listed.items.find((row: { creatorId: string }) => row.creatorId === creatorBId);
+    const listedC = listed.items.find((row: { creatorId: string }) => row.creatorId === creatorCId);
+    assert.equal(listedA.ratePerHour, 2);
+    assert.equal(listedA.effectiveRatePerHour, 2);
+    assert.equal(listedA.usesDefault, false);
+    assert.equal(listedA.name, 'Creator A');
+    assert.equal(listedA.email, 'creator-a@ashqe.test');
+    assert.equal(listedB.ratePerHour, 10);
+    assert.equal(listedC.ratePerHour, 12);
+
+    const reverted = await bodyOf(await call('PUT', `/api/admin/creators/${creatorCId}/rate`, adminToken, { ratePerHour: null }));
+    assert.equal(reverted.ratePerHour, null);
+    assert.equal(reverted.usesDefault, true);
+    assert.equal(reverted.effectiveRatePerHour, 7);
+    const history = await bodyOf(await call('GET', `/api/admin/creators/${creatorCId}/rate-history`, staffAdminToken));
+    assert.equal(history.items[0].ratePerHour, null);
+    assert.ok(history.items[0].effectiveFrom);
+    assert.equal(history.items[0].changedBy, 'Revenue Admin');
+    assert.equal(history.items[1].ratePerHour, 12);
+    assert.equal(history.data.items[1].changedBy, 'Revenue Admin');
+
+    const bulkRevert = await bodyOf(await call('PUT', '/api/admin/creators/rates/bulk', adminToken, {
+      creatorIds: [creatorBId],
+      ratePerHour: null,
+    }));
+    assert.equal(bulkRevert.updated, 1);
+    const creatorBOwn = await bodyOf(await call('GET', '/api/creator/revenue/rate', creatorBToken));
+    assert.equal(creatorBOwn.ratePerHour, null);
+    assert.equal(creatorBOwn.usesDefault, true);
+    assert.equal(creatorBOwn.effectiveRatePerHour, 7);
+    assert.equal(creatorBOwn.data.rateInrPerHour, 7);
+    assert.equal(creatorBOwn.data.source, 'default');
+
+    const firstStill = await CreatorRevenueDailyModel.findOne({ titleId: movie._id, day: '2026-12-02' }).lean();
+    const secondStill = await CreatorRevenueDailyModel.findOne({ titleId: movie._id, day: '2026-12-11' }).lean();
+    assert.equal(firstStill?.earningUnits, firstDaily?.earningUnits);
+    assert.equal(secondStill?.earningUnits, secondDaily?.earningUnits);
+    const creatorAOwn = await bodyOf(await call('GET', '/api/creator/revenue/rate', creatorAToken));
+    assert.equal(creatorAOwn.ratePerHour, 2);
+    assert.equal(creatorAOwn.effectiveRatePerHour, 2);
+    assert.equal(creatorAOwn.usesDefault, false);
   });
 });
