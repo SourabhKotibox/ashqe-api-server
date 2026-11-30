@@ -5,12 +5,13 @@ import { CreatorWatchCreditModel } from '../models/CreatorWatchCredit';
 import { EpisodeModel } from '../models/Episode';
 import { MovieModel } from '../models/Movie';
 import { TVShowModel } from '../models/TVShow';
-import { RevenueValidationError, resolveCurrentRates } from './creatorRevenueLedger';
+import { RevenueValidationError, getRateAt, resolveCurrentRates } from './creatorRevenueLedger';
 import {
   REVENUE_CURRENCY,
   REVENUE_TIMEZONE,
   RevenuePeriod,
   presentMoney,
+  presentSummary,
 } from './creatorRevenue';
 
 export const CONTENT_ANALYTICS_REVENUE_NOTE =
@@ -345,7 +346,10 @@ export async function creatorContentAnalytics(input: {
     }
   );
 
-  const rateFor = await resolveCurrentRates(creatorIds);
+  const [rateFor, platformRate] = await Promise.all([
+    resolveCurrentRates(creatorIds),
+    getRateAt(new Date()),
+  ]);
   const creatorsById = new Map(creators.map((creator) => [String(creator._id), creator]));
   const presentEpisode = (episode: EpisodeBucket) => ({
     episodeId: episode.episodeId,
@@ -379,6 +383,7 @@ export async function creatorContentAnalytics(input: {
       uniqueViewers: row.viewers.size,
       inCatalog: row.inCatalog,
       rateInrPerHour: rate.rateInrPerHour,
+      ratePerHour: rate.rateInrPerHour,
       rateSource: rate.rateSource,
       ...(row.type === 'series' ? { episodeCount: episodes.length, episodes } : {}),
     };
@@ -388,6 +393,8 @@ export async function creatorContentAnalytics(input: {
   const pageRows = rows.slice(skip, skip + input.limit);
   const scopedCreatorId = input.creatorId ? String(creatorIds[0]) : null;
   const scopedRate = scopedCreatorId ? rateFor(scopedCreatorId) : null;
+  const summaryRate = scopedRate?.rateInrPerHour ?? platformRate.rateInrPerHour;
+  const summary = presentSummary(totals.watchSeconds, totals.earningUnits, summaryRate);
 
   return {
     currency: REVENUE_CURRENCY,
@@ -399,11 +406,14 @@ export async function creatorContentAnalytics(input: {
     uniqueViewersScope: 'period' as const,
     revenueNote: CONTENT_ANALYTICS_REVENUE_NOTE,
     ...(scopedCreatorId ? { creatorId: scopedCreatorId, rate: scopedRate } : {}),
+    totalWatchHours: summary.totalWatchHours,
+    totalEarningsInr: summary.totalEarningsInr,
+    ratePerHour: summary.ratePerHour,
     totals: {
       contentCount: rows.length,
       movieCount: totals.movieCount,
       seriesCount: totals.seriesCount,
-      ...presentMoney(totals.watchSeconds, totals.earningUnits),
+      ...summary,
       earningUnits: totals.earningUnits,
       views: totals.views,
       uniqueViewers: totals.viewers.size,

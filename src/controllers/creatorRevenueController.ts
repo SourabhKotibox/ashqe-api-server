@@ -9,10 +9,17 @@ import {
   creatorRevenueSeries,
   creatorRevenueSummary,
   creatorRevenueTitles,
+  getCreatorRateHistory,
   getCreatorRatePayload,
+  getCreatorSelfRate,
   getRatePayload,
+  getRevenueSettings,
+  listCreatorRateItems,
   logRevenueFailure,
+  putRevenueSettings,
   recordCreatorPlayback,
+  setCreatorRatePerHour,
+  setCreatorRatesBulk,
   setCreatorWatchHourRate,
   setWatchHourRate,
 } from '../lib/creatorRevenueLedger';
@@ -46,6 +53,39 @@ const rateSchema = z.object({
   rateInrPerHour: z.coerce.number(),
   note: z.string().max(240).optional(),
 });
+
+const settingsSchema = z.object({
+  defaultRatePerHour: z.number().finite(),
+});
+
+const creatorRateSchema = z.object({
+  ratePerHour: z.union([z.number().finite(), z.null()]),
+});
+
+const bulkCreatorRateSchema = z.object({
+  creatorIds: z.array(z.string().min(1)).min(1).max(200),
+  ratePerHour: z.union([z.number().finite(), z.null()]),
+});
+
+const sendContract = <T extends object>(reply: FastifyReply, shape: T) =>
+  reply.send({ success: true, ...shape, data: shape });
+
+const sendRevenueError = (
+  reply: FastifyReply,
+  error: unknown,
+  logMessage: string,
+  fallback: string
+) => {
+  if (error instanceof RevenueValidationError) {
+    return reply.status(error.statusCode || 400).send({
+      success: false,
+      error: error.message,
+      ...(error.details ? { errors: error.details } : {}),
+    });
+  }
+  logRevenueFailure(error, logMessage);
+  return reply.status(500).send({ success: false, error: fallback });
+};
 
 const clampPage = (value: unknown, fallback: number, max: number) => {
   const n = Math.floor(Number(value));
@@ -183,6 +223,111 @@ export const getCreatorRevenueSeries = async (request: FastifyRequest, reply: Fa
     if (error instanceof RevenueValidationError) return reply.status(error.statusCode || 400).send({ success: false, error: error.message });
     logRevenueFailure(error, 'Error building creator revenue series');
     return reply.status(500).send({ success: false, error: 'Failed to load revenue series' });
+  }
+};
+
+/** GET /api/creator/revenue/rate — current rate for the signed-in creator. Read only. */
+export const getCreatorOwnWatchHourRate = async (request: FastifyRequest, reply: FastifyReply) => {
+  try {
+    const creatorId = creatorGuard(request, reply);
+    if (!creatorId) return;
+    const shape = await getCreatorSelfRate(creatorId);
+    return sendContract(reply, shape);
+  } catch (error: unknown) {
+    return sendRevenueError(reply, error, 'Error reading the signed-in creator rate', 'Failed to load the watch-hour rate');
+  }
+};
+
+const adminIdOf = (request: FastifyRequest) => {
+  const admin = (request as any).adminUser;
+  return String(admin?._id || admin?.id || '');
+};
+
+/** GET /api/admin/revenue-settings */
+export const getAdminRevenueSettings = async (_request: FastifyRequest, reply: FastifyReply) => {
+  try {
+    return sendContract(reply, await getRevenueSettings());
+  } catch (error: unknown) {
+    return sendRevenueError(reply, error, 'Error reading revenue settings', 'Failed to load revenue settings');
+  }
+};
+
+/** PUT /api/admin/revenue-settings */
+export const putAdminRevenueSettings = async (request: FastifyRequest, reply: FastifyReply) => {
+  try {
+    const parsed = settingsSchema.safeParse(request.body || {});
+    if (!parsed.success) {
+      return reply.status(400).send({ success: false, error: 'defaultRatePerHour must be a number >= 0', errors: parsed.error.flatten().fieldErrors });
+    }
+    const shape = await putRevenueSettings({
+      defaultRatePerHour: parsed.data.defaultRatePerHour,
+      setBy: adminIdOf(request),
+    });
+    return sendContract(reply, shape);
+  } catch (error: unknown) {
+    return sendRevenueError(reply, error, 'Error updating revenue settings', 'Failed to update revenue settings');
+  }
+};
+
+/** GET /api/admin/creators/rates */
+export const getAdminCreatorRates = async (request: FastifyRequest, reply: FastifyReply) => {
+  try {
+    const query = (request.query || {}) as { search?: string; page?: string; limit?: string };
+    const shape = await listCreatorRateItems({
+      search: query.search,
+      page: clampPage(query.page, 1, 10_000),
+      limit: clampPage(query.limit, 20, 100),
+    });
+    return sendContract(reply, shape);
+  } catch (error: unknown) {
+    return sendRevenueError(reply, error, 'Error listing creator rates', 'Failed to load creator rates');
+  }
+};
+
+/** PUT /api/admin/creators/:creatorId/rate */
+export const putAdminCreatorRate = async (request: FastifyRequest, reply: FastifyReply) => {
+  try {
+    const { creatorId } = request.params as { creatorId: string };
+    const parsed = creatorRateSchema.safeParse(request.body || {});
+    if (!parsed.success) {
+      return reply.status(400).send({ success: false, error: 'ratePerHour must be a number >= 0, or null to use the default', errors: parsed.error.flatten().fieldErrors });
+    }
+    const shape = await setCreatorRatePerHour({
+      creatorId,
+      ratePerHour: parsed.data.ratePerHour,
+      setBy: adminIdOf(request),
+    });
+    return sendContract(reply, shape);
+  } catch (error: unknown) {
+    return sendRevenueError(reply, error, 'Error updating a creator rate', 'Failed to update the creator rate');
+  }
+};
+
+/** PUT /api/admin/creators/rates/bulk */
+export const putAdminCreatorRatesBulk = async (request: FastifyRequest, reply: FastifyReply) => {
+  try {
+    const parsed = bulkCreatorRateSchema.safeParse(request.body || {});
+    if (!parsed.success) {
+      return reply.status(400).send({ success: false, error: 'creatorIds and ratePerHour are required', errors: parsed.error.flatten().fieldErrors });
+    }
+    const shape = await setCreatorRatesBulk({
+      creatorIds: parsed.data.creatorIds,
+      ratePerHour: parsed.data.ratePerHour,
+      setBy: adminIdOf(request),
+    });
+    return sendContract(reply, shape);
+  } catch (error: unknown) {
+    return sendRevenueError(reply, error, 'Error bulk-updating creator rates', 'Failed to update creator rates');
+  }
+};
+
+/** GET /api/admin/creators/:creatorId/rate-history */
+export const getAdminCreatorRateHistory = async (request: FastifyRequest, reply: FastifyReply) => {
+  try {
+    const { creatorId } = request.params as { creatorId: string };
+    return sendContract(reply, await getCreatorRateHistory(creatorId));
+  } catch (error: unknown) {
+    return sendRevenueError(reply, error, 'Error reading creator rate history', 'Failed to load creator rate history');
   }
 };
 

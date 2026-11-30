@@ -10,9 +10,12 @@
  * then converted to paise, so many small credits still add up to the hourly rate.
  *
  * Playback policy: the client reports media time actually played, not seek
- * distance. The server drops non-positive amounts, ignores a delta larger than
- * the wall clock since the previous report (plus a small skew), caps each
- * report, caps a session at the title duration, and caps one viewer per title
+ * distance. The server drops non-positive amounts. After the first observation,
+ * media time is credited in full when it fits inside twice the wall clock since
+ * the previous report, plus a small skew, so one real hour is one paid hour
+ * and playback up to 2x still counts. A jump larger than that is a seek and
+ * earns nothing. The first heartbeat, which has no wall clock yet, is capped.
+ * A session is capped at the title duration, and one viewer is capped per title
  * per IST day. The creator's own app account (same email or phone) is ignored.
  * Only published titles owned by an influencer count. Episode time is credited
  * to the series owner.
@@ -25,8 +28,10 @@ export const RATE_POLICY =
   'Each creator earns at their own INR rate per watch hour. A creator without an override uses the global default, which is the rate applied when a creator is approved. Watch time is valued at that creator\'s resolved rate when the seconds are credited. Changing a creator\'s rate or the default appends a history row from that moment and does not rewrite credits or daily totals already recorded.';
 
 export const REVENUE_LIMITS = {
-  /** A single report cannot mint more than this many seconds. Players should heartbeat about every 15s and on pause. */
+  /** First heartbeat only. Later reports are bounded by wall clock, not this cap. */
   maxEventSeconds: 45,
+  /** Media time may run up to this multiple of elapsed wall clock (2x playback). */
+  maxPlaybackRate: 2,
   wallSkewSeconds: 2,
   /** A gap longer than this starts a new session cap so a later sitting can count. */
   sessionGapSeconds: 30 * 60,
@@ -170,11 +175,29 @@ export function watchHoursFromSeconds(seconds: number): number {
 
 export function presentMoney(watchSeconds: number, earningUnits: number) {
   const amountPaise = amountPaiseFromUnits(earningUnits);
+  const amountInr = amountInrFromPaise(amountPaise);
+  const watchHours = watchHoursFromSeconds(watchSeconds);
+  const creditedRateInrPerHour = watchHours > 0
+    ? Math.round((amountInr / watchHours) * 100) / 100
+    : null;
   return {
     watchSeconds,
-    watchHours: watchHoursFromSeconds(watchSeconds),
+    watchHours,
     amountPaise,
-    amountInr: amountInrFromPaise(amountPaise),
+    amountInr,
+    earningsInr: amountInr,
+    creditedRateInrPerHour,
+  };
+}
+
+/** Summary aliases the admin panel reads, alongside the existing money fields. */
+export function presentSummary(watchSeconds: number, earningUnits: number, ratePerHour: number) {
+  const money = presentMoney(watchSeconds, earningUnits);
+  return {
+    ...money,
+    totalWatchHours: money.watchHours,
+    totalEarningsInr: money.earningsInr,
+    ratePerHour,
   };
 }
 
@@ -201,8 +224,10 @@ export function dailyCapSeconds(catalogDurationSeconds: number | null | undefine
 /**
  * Decide how many seconds of one report can earn.
  * `wallElapsedSeconds === null` means this is the first observation for the session.
- * Progress anchors on that first observation (0 credit). A heartbeat may credit
- * up to maxEventSeconds because the player is reporting time already played.
+ * Progress anchors on that first observation (0 credit) so a resume position is not
+ * minted. A first heartbeat may credit up to maxEventSeconds. Once a wall clock
+ * exists, the report earns its full media delta when that delta fits in
+ * maxPlaybackRate times the elapsed wall clock, plus skew. Seeks beyond that earn 0.
  */
 export function decidePlaybackCredit(input: {
   playedSeconds: number;
@@ -218,18 +243,16 @@ export function decidePlaybackCredit(input: {
     return { creditedSeconds: 0, reason: 'non_positive' };
   }
 
+  let credit = played;
   if (input.wallElapsedSeconds == null) {
     if (input.anchorWithoutWall) return { creditedSeconds: 0, reason: 'anchor' };
+    credit = Math.min(played, REVENUE_LIMITS.maxEventSeconds);
   } else {
     const wall = Number(input.wallElapsedSeconds);
-    if (!Number.isFinite(wall) || wall < 0 || played > wall + REVENUE_LIMITS.wallSkewSeconds) {
+    const allowed = Math.floor(wall * REVENUE_LIMITS.maxPlaybackRate + REVENUE_LIMITS.wallSkewSeconds);
+    if (!Number.isFinite(wall) || wall < 0 || played > allowed) {
       return { creditedSeconds: 0, reason: 'impossible_delta' };
     }
-  }
-
-  let credit = Math.min(played, REVENUE_LIMITS.maxEventSeconds);
-  if (input.wallElapsedSeconds != null) {
-    credit = Math.min(credit, Math.floor(input.wallElapsedSeconds + REVENUE_LIMITS.wallSkewSeconds));
   }
 
   const sessionRoom = Math.floor(input.sessionCap - input.sessionCreditedSeconds);
