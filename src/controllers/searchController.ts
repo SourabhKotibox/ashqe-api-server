@@ -13,6 +13,7 @@ import {
 
 // Helper: try to extract userId from JWT (optional auth)
 import { extractOptionalUser } from '../lib/jwtHelper';
+import { excludeWebSeries } from '../lib/webSeriesScope';
 
 const getOptionalUserId = (request: FastifyRequest): string | null => {
   return extractOptionalUser(request)?.userId || null;
@@ -59,7 +60,7 @@ export const getRecommendations = async (preferredLanguage: string, userPlan = '
 
   const [recMovies, recShows] = await Promise.all([
     MovieModel.find(filter).sort({ views: -1, createdAt: -1 }).limit(12).lean(),
-    TVShowModel.find(filter).sort({ views: -1, createdAt: -1 }).limit(12).lean(),
+    TVShowModel.find({ ...filter, ...excludeWebSeries }).sort({ views: -1, createdAt: -1 }).limit(12).lean(),
   ]);
 
   const recommendationsList = [
@@ -110,7 +111,7 @@ export const getSearchPage = async (request: FastifyRequest, reply: FastifyReply
           .limit(6)
           .select('title views likes')
           .lean(),
-        TVShowModel.find({ status: 'published' })
+        TVShowModel.find({ status: 'published', ...excludeWebSeries })
           .sort({ views: -1, likes: -1 })
           .limit(6)
           .select('title views likes')
@@ -184,7 +185,7 @@ export const getSearchPage = async (request: FastifyRequest, reply: FastifyReply
       matchedMovies = await MovieModel.find(movieFilter).limit(20).lean();
     }
     if (!isMovieSearch) {
-      matchedShows = await TVShowModel.find(showFilter).limit(20).lean();
+      matchedShows = await TVShowModel.find({ ...showFilter, ...excludeWebSeries }).limit(20).lean();
     }
 
     const results = [

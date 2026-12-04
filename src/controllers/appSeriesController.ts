@@ -10,6 +10,7 @@ import { buildShareUrl } from '../lib/config';
 import { isS3Configured, getS3PublicUrl } from '../lib/s3';
 import { extractOptionalUser } from '../lib/jwtHelper';
 import { resolveEffectiveUserPlan } from '../lib/subscriptionAccess';
+import { excludeWebSeries, isWebSeriesDoc } from '../lib/webSeriesScope';
 
 // Helper to convert relative URLs to absolute URLs
 const toAbsoluteUrl = (
@@ -67,7 +68,7 @@ export const getSeriesDetail = async (request: FastifyRequest, reply: FastifyRep
       .populate('languages', 'name')
       .lean();
 
-    if (!series || series.status !== 'published' || false) {
+    if (!series || series.status !== 'published' || isWebSeriesDoc(series)) {
       return reply.status(404).send({ success: false, message: 'Series not found.' });
     }
 
@@ -100,6 +101,7 @@ export const getSeriesDetail = async (request: FastifyRequest, reply: FastifyRep
       const relatedSeries = await TVShowModel.find({
         _id: { $ne: series._id },
         status: 'published',
+        ...excludeWebSeries,
         genres: { $in: genreIds },
       })
         .select('title thumbnail bannerImage duration year rating genres contentType')

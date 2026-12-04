@@ -47,14 +47,16 @@ const webSeries: FastifyPluginAsync = async (fastify) => {
   const edit = { onRequest: [requirePermission('tvShows', 'canEdit')] };
   const del = { onRequest: [requirePermission('tvShows', 'canDelete')] };
 
-  // Episodes (registered before '/:id' so they are not captured as an id)
-  fastify.get('/episodes', view, getAllEpisodes);
-  fastify.get('/episodes/seasons', view, getSeasons);
-  fastify.post('/episodes', create, createEpisode);
-  fastify.get('/episodes/:id', view, getEpisodeById);
-  fastify.put('/episodes/:id', edit, updateEpisode);
-  fastify.delete('/episodes/:id', del, deleteEpisode);
-  fastify.patch('/episodes/:id/lock', edit, toggleEpisodeLock);
+  // Episodes (registered before '/:id' so they are not captured as an id).
+  // forceWebSeriesQuery scopes list/seasons and create/update parent checks.
+  const webSeriesEpisodes = { preHandler: forceWebSeriesQuery };
+  fastify.get('/episodes', { ...view, ...webSeriesEpisodes }, getAllEpisodes);
+  fastify.get('/episodes/seasons', { ...view, ...webSeriesEpisodes }, getSeasons);
+  fastify.post('/episodes', { ...create, ...webSeriesEpisodes }, createEpisode);
+  fastify.get('/episodes/:id', { ...view, ...webSeriesEpisodes }, getEpisodeById);
+  fastify.put('/episodes/:id', { ...edit, ...webSeriesEpisodes }, updateEpisode);
+  fastify.delete('/episodes/:id', { ...del, ...webSeriesEpisodes }, deleteEpisode);
+  fastify.patch('/episodes/:id/lock', { ...edit, ...webSeriesEpisodes }, toggleEpisodeLock);
 
   // Series
   fastify.get('/', { ...view, preHandler: forceWebSeriesQuery }, getAllTVShows);

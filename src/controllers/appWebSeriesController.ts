@@ -61,7 +61,17 @@ const formatDuration = (seconds?: number | null) => {
   return m > 0 ? `${m}m ${s}s` : `${s}s`;
 };
 
-const playableUrl = (ep: any) => ep.hlsUrl || ep.sourceVideoUrl || null;
+const QUALITY_RANK = ['2160p', '1440p', '1080p', '720p', '480p', '360p', '240p', '144p'];
+
+const playableUrl = (ep: any) => {
+  const qualities = Array.isArray(ep?.videoQualities) ? ep.videoQualities : [];
+  const ranked = [...qualities]
+    .filter((q: any) => typeof q?.url === 'string' && q.url.length > 0)
+    .sort((a: any, b: any) => QUALITY_RANK.indexOf(b.quality) - QUALITY_RANK.indexOf(a.quality));
+  // Prefer a concrete rendition playlist: some mobile players fail on a
+  // master m3u8 whose variant paths are relative.
+  return ranked[0]?.url || ep?.hlsUrl || ep?.sourceVideoUrl || null;
+};
 
 const mapSeries = (s: any, resolve: UrlResolver, userPlan: string, episodeCount = 0) => {
   const plan = s.planRequired || 'free';
@@ -86,6 +96,7 @@ const mapSeries = (s: any, resolve: UrlResolver, userPlan: string, episodeCount 
     planRequired: plan,
     isLocked: !canAccessContent(plan, userPlan),
     episodeCount,
+    trailerUrl: resolve(s.trailerUrl),
     shareUrl: buildShareUrl(s._id.toString(), 'show'),
   };
 };
@@ -231,5 +242,71 @@ export const getWebSeriesDetail = async (request: FastifyRequest, reply: Fastify
   } catch (error: any) {
     logger.error({ error }, 'Error getting web series detail');
     return reply.status(500).send({ success: false, message: 'Failed to fetch web series.' });
+  }
+};
+
+
+/** Reels-style Explore feed of vertical series trailers. */
+export const getVerticalExplore = async (request: FastifyRequest, reply: FastifyReply) => {
+  try {
+    const q = request.query as { offset?: string; limit?: string };
+    const offset = Math.max(0, Number(q.offset || 0));
+    const limit = Math.min(20, Math.max(1, Number(q.limit || 8)));
+
+    const [rows, resolve, userPlan, total] = await Promise.all([
+      TVShowModel.find(WEB_SERIES_FILTER)
+        .populate('genres', 'name')
+        .sort({ featured: -1, trending: -1, createdAt: -1 })
+        .skip(offset)
+        .limit(limit)
+        .lean(),
+      buildResolver(request),
+      viewerPlan(request),
+      TVShowModel.countDocuments(WEB_SERIES_FILTER),
+    ]);
+    const ids = rows.map((r: any) => r._id);
+    const [counts, firstEpisodes] = await Promise.all([
+      episodeCounts(ids),
+      EpisodeModel.aggregate([
+        { $match: { tvShowId: { $in: ids }, processingStatus: 'ready' } },
+        { $sort: { season: 1, episode: 1 } },
+        { $group: { _id: '$tvShowId', ep: { $first: '$$ROOT' } } },
+      ]),
+    ]);
+    const firstBySeries = new Map(firstEpisodes.map((r: any) => [r._id.toString(), r.ep]));
+
+    const items = rows.map((s: any) => {
+      const first = firstBySeries.get(s._id.toString());
+      const mapped = first ? mapEpisode(first, s, resolve, userPlan) : null;
+      const trailer = resolve(s.trailerUrl) || mapped?.videoUrl || null;
+      const locked = mapped ? mapped.isLocked : !canAccessContent(s.planRequired || 'free', userPlan);
+      return {
+        ...mapSeries(s, resolve, userPlan, counts.get(s._id.toString()) || 0),
+        type: 'webSeries',
+        trailerUrl: resolve(s.trailerUrl),
+        videoUrl: locked ? null : trailer,
+        firstEpisodeId: mapped?.id || '',
+        firstEpisodeTitle: mapped?.title || '',
+        firstEpisodeThumbnail: mapped?.thumbnail || resolve(s.thumbnail),
+        firstEpisodeDuration: mapped?.duration || 0,
+        firstEpisodeIsFree: mapped?.isFree ?? false,
+        firstEpisode: mapped,
+      };
+    });
+
+    return reply.send({
+      success: true,
+      data: {
+        items,
+        offset,
+        limit,
+        nextOffset: offset + rows.length,
+        hasMore: offset + rows.length < total,
+        total,
+      },
+    });
+  } catch (error: any) {
+    logger.error({ error }, 'Error building vertical explore feed');
+    return reply.status(500).send({ success: false, message: 'Failed to fetch explore feed.' });
   }
 };

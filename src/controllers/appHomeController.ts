@@ -37,6 +37,7 @@ const buildUrlResolver = (request: FastifyRequest) =>
   };
 
 import { extractOptionalUser } from '../lib/jwtHelper';
+import { excludeWebSeries, onlyWebSeries } from '../lib/webSeriesScope';
 
 // Helper: try to extract userId from JWT (optional auth — no error if missing/invalid)
 const getAuthData = (request: FastifyRequest): { userId: string | null; profileId: string | null } => {
@@ -213,9 +214,10 @@ export const getHomePage = async (request: FastifyRequest, reply: FastifyReply) 
     }
 
     // Get sections from database, or fallback to default
-    let contentTypes = ['movie', 'mixed', 'webseries', 'tvshow', 'web'];
+    let contentTypes = ['movie', 'mixed', 'webseries', 'tvshow', 'web', 'verticalseries'];
     if (requestedTab === 'movie') contentTypes = ['movie', 'mixed'];
     else if (requestedTab === 'webseries' || requestedTab === 'tvshow') contentTypes = ['webseries', 'tvshow'];
+    else if (requestedTab === 'verticalseries') contentTypes = ['verticalseries'];
 
     const dbSections = await SectionModel.find({
       contentType: { $in: contentTypes as any[] },
@@ -305,7 +307,7 @@ export const getHomePage = async (request: FastifyRequest, reply: FastifyReply) 
       }
       
       if (showFilter) {
-        const rawS = await TVShowModel.find(showFilter)
+        const rawS = await TVShowModel.find({ ...showFilter, ...(section.contentType === 'verticalseries' ? onlyWebSeries : excludeWebSeries) })
           .sort(section.sortBy)
           .limit(section.limit)
           .populate('languages', 'name')
@@ -510,9 +512,10 @@ export const getAppBanners = async (request: FastifyRequest, reply: FastifyReply
     // Build URL resolver (local storage)
     const resolveUrl = buildUrlResolver(request);
 
-    let contentTypes: ('movie' | 'tvShow')[] = ['movie', 'tvShow'];
+    let contentTypes: ('movie' | 'tvShow' | 'webSeries')[] = ['movie', 'tvShow', 'webSeries'];
     if (requestedTab === 'movie') contentTypes = ['movie'];
     else if (requestedTab === 'webseries' || requestedTab === 'tvshow') contentTypes = ['tvShow'];
+    else if (requestedTab === 'verticalseries') contentTypes = ['webSeries'];
 
     const bannersRaw = await BannerModel.find({
       isActive: true,

@@ -6,6 +6,29 @@ import { logger } from '../lib/logger';
 import { isRawLocalVideo } from '../lib/contentResolver';
 import { assignCreatedBy, isInfluencerRequest, ownershipClause, requestUserId, sameOwner } from '../lib/creatorAccess';
 import { releaseDocumentMedia } from '../lib/uploadHandler';
+import { isWebSeriesDoc, parentShowContentFilter } from '../lib/webSeriesScope';
+
+/** Restrict episodes to parent shows of the requested contentType (webSeries vs everything else). */
+export const episodeTvShowIdFilter = async (query: {
+  tvShowId?: string;
+  TVShowType?: string;
+  contentType?: string;
+}) => {
+  const typeFilter = parentShowContentFilter(query.contentType);
+  if (query.tvShowId) {
+    if (!Types.ObjectId.isValid(query.tvShowId)) {
+      return { tvShowId: { $in: [] as Types.ObjectId[] } };
+    }
+    const show = await TVShowModel.findOne({ _id: query.tvShowId, ...typeFilter }).select('_id').lean();
+    return show
+      ? { tvShowId: show._id }
+      : { tvShowId: { $in: [] as Types.ObjectId[] } };
+  }
+  const find: Record<string, unknown> = { ...typeFilter };
+  if (query.TVShowType) find.TVShowType = query.TVShowType;
+  const ids = await TVShowModel.find(find).select('_id').lean();
+  return { tvShowId: { $in: ids.map((c) => c._id) } };
+};
 
 export const getAllEpisodes = async (request: FastifyRequest, reply: FastifyReply) => {
   try {
@@ -16,6 +39,7 @@ export const getAllEpisodes = async (request: FastifyRequest, reply: FastifyRepl
       season?: string;
       TVShowType?: string;
       search?: string;
+      contentType?: string;
     };
 
     const page = Math.max(1, Number(query.page || 1));
@@ -23,21 +47,13 @@ export const getAllEpisodes = async (request: FastifyRequest, reply: FastifyRepl
     const skip = (page - 1) * limit;
 
     const filter: any = {};
-    if (query.tvShowId) {
-      if (isInfluencerRequest(request)) {
-        const show = await TVShowModel.findById(query.tvShowId).select('createdBy').lean();
-        if (!show || !sameOwner(show, requestUserId(request))) {
-          return reply.status(404).send({ success: false, error: 'TVShow not found' });
-        }
+    if (query.tvShowId && isInfluencerRequest(request)) {
+      const show = await TVShowModel.findById(query.tvShowId).select('createdBy contentType').lean();
+      if (!show || !sameOwner(show, requestUserId(request))) {
+        return reply.status(404).send({ success: false, error: 'TVShow not found' });
       }
-      filter.tvShowId = query.tvShowId;
-    } else if (query.TVShowType) {
-      const tvShowIds = await TVShowModel.find({ TVShowType: query.TVShowType as 'drama' | 'movie' })
-        .select('_id')
-        .lean()
-        .then((contents) => contents.map((c) => c._id));
-      filter.tvShowId = { $in: tvShowIds };
     }
+    Object.assign(filter, await episodeTvShowIdFilter(query));
 
     Object.assign(filter, ownershipClause(request));
 
@@ -51,7 +67,7 @@ export const getAllEpisodes = async (request: FastifyRequest, reply: FastifyRepl
 
     const [episodes, total] = await Promise.all([
       EpisodeModel.find(filter)
-        .populate('tvShowId', 'title thumbnail TVShowType type')
+        .populate('tvShowId', 'title thumbnail TVShowType type contentType orientation')
         .populate('subtitleLanguages', 'name code')
         .populate('audioLanguages', 'name code')
         .populate('subtitles.language', 'name code')
@@ -98,13 +114,19 @@ export const getEpisodeById = async (request: FastifyRequest, reply: FastifyRepl
     }
 
     const episode = await EpisodeModel.findById(id)
-      .populate('tvShowId', 'title thumbnail TVShowType type')
+      .populate('tvShowId', 'title thumbnail TVShowType type contentType orientation')
       .populate('subtitleLanguages', 'name code')
       .populate('audioLanguages', 'name code')
       .populate('subtitles.language', 'name code')
       .lean();
 
     if (!episode) {
+      return reply.status(404).send({ success: false, error: 'Episode not found' });
+    }
+
+    const wantWebSeries = (request.query as { contentType?: string }).contentType === 'webSeries';
+    const parent = episode.tvShowId as { contentType?: string } | null;
+    if (parent && wantWebSeries !== isWebSeriesDoc(parent)) {
       return reply.status(404).send({ success: false, error: 'Episode not found' });
     }
 
@@ -133,10 +155,19 @@ export const createEpisode = async (request: FastifyRequest, reply: FastifyReply
     }
 
     if (body.tvShowId) {
-      const show = await TVShowModel.findById(body.tvShowId).select('createdBy').lean();
+      const show = await TVShowModel.findById(body.tvShowId).select('createdBy contentType').lean();
       if (!show) return reply.status(404).send({ success: false, error: 'TVShow not found' });
       if (isInfluencerRequest(request) && !sameOwner(show, requestUserId(request))) {
         return reply.status(404).send({ success: false, error: 'TVShow not found' });
+      }
+      const wantWebSeries = (request.query as { contentType?: string }).contentType === 'webSeries';
+      if (wantWebSeries !== isWebSeriesDoc(show)) {
+        return reply.status(400).send({
+          success: false,
+          error: wantWebSeries
+            ? 'Episodes on this page must belong to a vertical series'
+            : 'Vertical series episodes must be managed under Vertical Series',
+        });
       }
     }
 
@@ -168,10 +199,20 @@ export const updateEpisode = async (request: FastifyRequest, reply: FastifyReply
     if (!existingEpisode) {
       return reply.status(404).send({ success: false, error: 'Episode not found' });
     }
-    if (body.tvShowId && isInfluencerRequest(request)) {
-      const show = await TVShowModel.findById(body.tvShowId).select('createdBy').lean();
-      if (!show || !sameOwner(show, requestUserId(request))) {
+    if (body.tvShowId) {
+      const show = await TVShowModel.findById(body.tvShowId).select('createdBy contentType').lean();
+      if (!show) return reply.status(404).send({ success: false, error: 'TVShow not found' });
+      if (isInfluencerRequest(request) && !sameOwner(show, requestUserId(request))) {
         return reply.status(404).send({ success: false, error: 'TVShow not found' });
+      }
+      const wantWebSeries = (request.query as { contentType?: string }).contentType === 'webSeries';
+      if (wantWebSeries !== isWebSeriesDoc(show)) {
+        return reply.status(400).send({
+          success: false,
+          error: wantWebSeries
+            ? 'Episodes on this page must belong to a vertical series'
+            : 'Vertical series episodes must be managed under Vertical Series',
+        });
       }
     }
     delete body.createdBy;
@@ -266,20 +307,10 @@ export const getSeasons = async (request: FastifyRequest, reply: FastifyReply) =
     const query = request.query as {
       TVShowType?: string;
       tvShowId?: string;
+      contentType?: string;
     };
 
-    const matchFilter: any = { ...ownershipClause(request) };
-    if (query.tvShowId && Types.ObjectId.isValid(query.tvShowId)) {
-      matchFilter.tvShowId = new Types.ObjectId(query.tvShowId);
-    }
-
-    if (query.TVShowType) {
-      const tvShowIds = await TVShowModel.find({ TVShowType: query.TVShowType as 'drama' | 'movie' })
-        .select('_id')
-        .lean()
-        .then((contents) => contents.map((c) => c._id));
-      matchFilter.tvShowId = { $in: tvShowIds };
-    }
+    const matchFilter: any = { ...ownershipClause(request), ...(await episodeTvShowIdFilter(query)) };
 
     const seasons = await EpisodeModel.aggregate([
       { $match: matchFilter },
