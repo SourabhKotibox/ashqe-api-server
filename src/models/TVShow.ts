@@ -12,7 +12,9 @@ export interface ITVShow extends Document {
   posterImage?: string;
   trailerUrl?: string;
   sourceVideoUrl?: string;
-  contentType?: 'tvShow';
+  /** 'webSeries' marks a vertical (9:16) web series; everything else is a regular TV show. */
+  contentType?: 'tvShow' | 'webSeries';
+  orientation?: 'landscape' | 'portrait';
   genres: mongoose.Types.ObjectId[];
   categories: mongoose.Types.ObjectId[];
   sections: string[];
@@ -93,7 +95,8 @@ const TVShowSchema = new Schema<ITVShow>(
     posterImage: String,
     trailerUrl: String,
     sourceVideoUrl: String,
-    contentType: { type: String, default: 'tvShow' },
+    contentType: { type: String, default: 'tvShow', index: true },
+    orientation: { type: String, enum: ['landscape', 'portrait'], default: 'landscape' },
     genres: [{ type: Schema.Types.ObjectId, ref: 'Genre' }],
     categories: [{ type: Schema.Types.ObjectId, ref: 'Category' }],
     sections: { type: [String], default: [] },

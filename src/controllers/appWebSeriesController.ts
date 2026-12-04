@@ -1,0 +1,235 @@
+import type { FastifyReply, FastifyRequest } from 'fastify';
+import mongoose from 'mongoose';
+import { TVShowModel } from '../models/TVShow';
+import { EpisodeModel } from '../models/Episode';
+import { logger } from '../lib/logger';
+import { buildShareUrl } from '../lib/config';
+import { isS3Configured, getS3PublicUrl } from '../lib/s3';
+import { extractOptionalUser } from '../lib/jwtHelper';
+import { canAccessContent, resolveEffectiveUserPlan } from '../lib/subscriptionAccess';
+
+/**
+ * Public app endpoints for vertical web series (ported from Manch24 short dramas).
+ *   GET /app/web-series              list of published web series
+ *   GET /app/web-series/feed         reel feed: one card per series with its first playable episode
+ *   GET /app/web-series/:id          series detail + every episode (video URL only when unlocked)
+ */
+
+const WEB_SERIES_FILTER = { contentType: 'webSeries', status: 'published' } as const;
+
+type UrlResolver = (url?: string | null) => string | null;
+
+const buildResolver = async (request: FastifyRequest): Promise<UrlResolver> => {
+  const s3Active = await isS3Configured();
+  let s3BaseUrl = '';
+  if (s3Active) {
+    const s3Url = await getS3PublicUrl('');
+    s3BaseUrl = s3Url.endsWith('/') ? s3Url.slice(0, -1) : s3Url;
+  }
+  return (url) => {
+    if (!url) return null;
+    if (url.startsWith('http://') || url.startsWith('https://')) return url;
+    const isLocalHls = url.startsWith('hls/') || url.startsWith('/uploads/hls/') || url.includes('/hls/');
+    if (s3Active && !isLocalHls) {
+      const key = url.replace(/^\/+/, '').replace(/^uploads\//, '');
+      return `${s3BaseUrl}/${key}`;
+    }
+    let rel = url;
+    if (!rel.startsWith('/uploads/')) {
+      rel = rel.startsWith('uploads/') ? `/${rel}` : `/uploads/${rel.replace(/^\/+/, '')}`;
+    }
+    return `${request.protocol}://${request.hostname}${rel}`;
+  };
+};
+
+const viewerPlan = async (request: FastifyRequest): Promise<string> => {
+  const user = extractOptionalUser(request);
+  if (!user?.userId) return 'free';
+  try {
+    return await resolveEffectiveUserPlan(user.userId);
+  } catch {
+    return 'free';
+  }
+};
+
+const formatDuration = (seconds?: number | null) => {
+  if (!seconds) return null;
+  const h = Math.floor(seconds / 3600);
+  const m = Math.floor((seconds % 3600) / 60);
+  const s = Math.floor(seconds % 60);
+  if (h > 0) return `${h}h ${m}m`;
+  return m > 0 ? `${m}m ${s}s` : `${s}s`;
+};
+
+const playableUrl = (ep: any) => ep.hlsUrl || ep.sourceVideoUrl || null;
+
+const mapSeries = (s: any, resolve: UrlResolver, userPlan: string, episodeCount = 0) => {
+  const plan = s.planRequired || 'free';
+  return {
+    id: s._id.toString(),
+    title: s.title,
+    description: s.description || null,
+    shortDescription: s.shortDescription || null,
+    thumbnail: resolve(s.thumbnail),
+    posterImage: resolve(s.posterImage || s.thumbnail),
+    bannerImage: resolve(s.bannerImage),
+    genres: (s.genres || []).map((g: any) => g?.name || g),
+    languages: (s.languages || []).map((l: any) => l?.name || l),
+    year: s.year || null,
+    rating: s.rating || null,
+    views: s.views || 0,
+    likes: s.likes || 0,
+    featured: !!s.featured,
+    trending: !!s.trending,
+    contentType: 'webSeries',
+    orientation: s.orientation || 'portrait',
+    planRequired: plan,
+    isLocked: !canAccessContent(plan, userPlan),
+    episodeCount,
+    shareUrl: buildShareUrl(s._id.toString(), 'show'),
+  };
+};
+
+const mapEpisode = (ep: any, series: any, resolve: UrlResolver, userPlan: string) => {
+  const unlocked = !!ep.isFree || canAccessContent(series.planRequired || 'free', userPlan);
+  const url = resolve(playableUrl(ep));
+  return {
+    id: ep._id.toString(),
+    seriesId: series._id.toString(),
+    season: ep.season,
+    episode: ep.episode,
+    title: ep.title,
+    description: ep.description || null,
+    thumbnail: resolve(ep.thumbnail || series.posterImage || series.thumbnail),
+    duration: ep.duration || null,
+    durationFormatted: formatDuration(ep.duration),
+    isFree: !!ep.isFree,
+    isLocked: !unlocked,
+    processingStatus: ep.processingStatus || 'ready',
+    videoUrl: unlocked ? url : null,
+    hlsUrl: unlocked ? url : null,
+  };
+};
+
+const episodeCounts = async (ids: mongoose.Types.ObjectId[]) => {
+  if (!ids.length) return new Map<string, number>();
+  const rows = await EpisodeModel.aggregate([
+    { $match: { tvShowId: { $in: ids }, processingStatus: 'ready' } },
+    { $group: { _id: '$tvShowId', count: { $sum: 1 } } },
+  ]);
+  return new Map(rows.map((r: any) => [r._id.toString(), r.count as number]));
+};
+
+export const listWebSeries = async (request: FastifyRequest, reply: FastifyReply) => {
+  try {
+    const q = request.query as { page?: string; limit?: string; search?: string };
+    const page = Math.max(1, Number(q.page || 1));
+    const limit = Math.min(50, Math.max(1, Number(q.limit || 20)));
+    const filter: any = { ...WEB_SERIES_FILTER };
+    if (q.search) filter.title = new RegExp(String(q.search).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
+
+    const [rows, total, resolve, userPlan] = await Promise.all([
+      TVShowModel.find(filter)
+        .populate('genres', 'name')
+        .populate('languages', 'name')
+        .sort({ featured: -1, createdAt: -1 })
+        .skip((page - 1) * limit)
+        .limit(limit)
+        .lean(),
+      TVShowModel.countDocuments(filter),
+      buildResolver(request),
+      viewerPlan(request),
+    ]);
+    const counts = await episodeCounts(rows.map((r: any) => r._id));
+    return reply.send({
+      success: true,
+      data: rows.map((s: any) => mapSeries(s, resolve, userPlan, counts.get(s._id.toString()) || 0)),
+      pagination: { page, limit, total, pages: Math.ceil(total / limit) },
+    });
+  } catch (error: any) {
+    logger.error({ error }, 'Error listing web series');
+    return reply.status(500).send({ success: false, message: 'Failed to fetch web series.' });
+  }
+};
+
+export const getWebSeriesFeed = async (request: FastifyRequest, reply: FastifyReply) => {
+  try {
+    const q = request.query as { offset?: string; limit?: string };
+    const offset = Math.max(0, Number(q.offset || 0));
+    const limit = Math.min(20, Math.max(1, Number(q.limit || 10)));
+
+    const [rows, resolve, userPlan] = await Promise.all([
+      TVShowModel.find(WEB_SERIES_FILTER)
+        .populate('genres', 'name')
+        .sort({ featured: -1, trending: -1, createdAt: -1 })
+        .skip(offset)
+        .limit(limit)
+        .lean(),
+      buildResolver(request),
+      viewerPlan(request),
+    ]);
+    const ids = rows.map((r: any) => r._id);
+    const [counts, firstEpisodes] = await Promise.all([
+      episodeCounts(ids),
+      EpisodeModel.aggregate([
+        { $match: { tvShowId: { $in: ids }, processingStatus: 'ready' } },
+        { $sort: { season: 1, episode: 1 } },
+        { $group: { _id: '$tvShowId', ep: { $first: '$$ROOT' } } },
+      ]),
+    ]);
+    const firstBySeries = new Map(firstEpisodes.map((r: any) => [r._id.toString(), r.ep]));
+
+    const data = rows
+      .map((s: any) => {
+        const first = firstBySeries.get(s._id.toString());
+        if (!first) return null; // nothing playable yet
+        return {
+          ...mapSeries(s, resolve, userPlan, counts.get(s._id.toString()) || 0),
+          firstEpisode: mapEpisode(first, s, resolve, userPlan),
+        };
+      })
+      .filter(Boolean);
+
+    return reply.send({
+      success: true,
+      data,
+      pagination: { offset, limit, nextOffset: offset + rows.length, hasMore: rows.length === limit },
+    });
+  } catch (error: any) {
+    logger.error({ error }, 'Error building web series feed');
+    return reply.status(500).send({ success: false, message: 'Failed to fetch web series feed.' });
+  }
+};
+
+export const getWebSeriesDetail = async (request: FastifyRequest, reply: FastifyReply) => {
+  try {
+    const { id } = request.params as { id: string };
+    if (!mongoose.Types.ObjectId.isValid(id)) {
+      return reply.status(400).send({ success: false, message: 'Invalid web series ID.' });
+    }
+    const [series, resolve, userPlan] = await Promise.all([
+      TVShowModel.findOne({ _id: id, ...WEB_SERIES_FILTER })
+        .populate('genres', 'name')
+        .populate('languages', 'name')
+        .lean(),
+      buildResolver(request),
+      viewerPlan(request),
+    ]);
+    if (!series) return reply.status(404).send({ success: false, message: 'Web series not found.' });
+
+    const episodes = await EpisodeModel.find({ tvShowId: series._id, processingStatus: 'ready' })
+      .sort({ season: 1, episode: 1 })
+      .lean();
+
+    return reply.send({
+      success: true,
+      data: {
+        ...mapSeries(series, resolve, userPlan, episodes.length),
+        episodes: episodes.map((ep: any) => mapEpisode(ep, series, resolve, userPlan)),
+      },
+    });
+  } catch (error: any) {
+    logger.error({ error }, 'Error getting web series detail');
+    return reply.status(500).send({ success: false, message: 'Failed to fetch web series.' });
+  }
+};
