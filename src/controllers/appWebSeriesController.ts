@@ -67,7 +67,11 @@ const playableUrl = (ep: any) => {
   const qualities = Array.isArray(ep?.videoQualities) ? ep.videoQualities : [];
   const ranked = [...qualities]
     .filter((q: any) => typeof q?.url === 'string' && q.url.length > 0)
-    .sort((a: any, b: any) => QUALITY_RANK.indexOf(b.quality) - QUALITY_RANK.indexOf(a.quality));
+    .sort((a: any, b: any) => {
+    const ia = QUALITY_RANK.indexOf(a.quality);
+    const ib = QUALITY_RANK.indexOf(b.quality);
+    return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib);
+  });
   // Prefer a concrete rendition playlist: some mobile players fail on a
   // master m3u8 whose variant paths are relative.
   return ranked[0]?.url || ep?.hlsUrl || ep?.sourceVideoUrl || null;
