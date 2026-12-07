@@ -48,7 +48,7 @@ import { getWebBrowse } from '../controllers/webBrowseController';
 import { getWebDetail } from '../controllers/webDetailController';
 import { getMovieDetail } from '../controllers/appMovieController';
 import { getSeriesDetail } from '../controllers/appSeriesController';
-import { listWebSeries, getWebSeriesFeed, getWebSeriesDetail, getVerticalExplore } from '../controllers/appWebSeriesController';
+import { listWebSeries, getWebSeriesFeed, getWebSeriesDetail, getVerticalExplore, getShotsHome } from '../controllers/appWebSeriesController';
 import webSeriesRoutes from './webSeries';
 import adRoutes from './ad';
 import adminNotificationsRoutes from './adminNotifications';
@@ -167,6 +167,7 @@ const router: FastifyPluginAsync = async (fastify) => {
   // Vertical web series (reels-style player in the app)
   fastify.get('/app/web-series', listWebSeries);
   fastify.get('/app/web-series/feed', getWebSeriesFeed);
+  fastify.get('/app/web-series/home', getShotsHome);
   fastify.get('/app/explore', getVerticalExplore);
   fastify.get('/app/web-series/:id', getWebSeriesDetail);
 

@@ -20,6 +20,16 @@ import {
   getSeasons,
   toggleEpisodeLock,
 } from '../controllers/episodeController';
+import {
+  createShotsBanner,
+  createShotsCategory,
+  deleteShotsBanner,
+  deleteShotsCategory,
+  listShotsBanners,
+  listShotsCategories,
+  updateShotsBanner,
+  updateShotsCategory,
+} from '../controllers/shotsController';
 import { requirePermission } from '../middlewares/rbac';
 
 /**
@@ -57,6 +67,16 @@ const webSeries: FastifyPluginAsync = async (fastify) => {
   fastify.put('/episodes/:id', { ...edit, ...webSeriesEpisodes }, updateEpisode);
   fastify.delete('/episodes/:id', { ...del, ...webSeriesEpisodes }, deleteEpisode);
   fastify.patch('/episodes/:id/lock', { ...edit, ...webSeriesEpisodes }, toggleEpisodeLock);
+
+  // Shorts page: banners + categories (tvShows permissions, same module)
+  fastify.get('/shots/banners', view, listShotsBanners);
+  fastify.post('/shots/banners', create, createShotsBanner);
+  fastify.put('/shots/banners/:id', edit, updateShotsBanner);
+  fastify.delete('/shots/banners/:id', del, deleteShotsBanner);
+  fastify.get('/shots/categories', view, listShotsCategories);
+  fastify.post('/shots/categories', create, createShotsCategory);
+  fastify.put('/shots/categories/:id', edit, updateShotsCategory);
+  fastify.delete('/shots/categories/:id', del, deleteShotsCategory);
 
   // Series
   fastify.get('/', { ...view, preHandler: forceWebSeriesQuery }, getAllTVShows);

@@ -518,6 +518,7 @@ export const getAppBanners = async (request: FastifyRequest, reply: FastifyReply
     else if (requestedTab === 'verticalseries') contentTypes = ['webSeries'];
 
     const bannersRaw = await BannerModel.find({
+      placement: { $ne: 'shots' },
       isActive: true,
       targetPlatforms: platform,
       contentType: { $in: contentTypes },

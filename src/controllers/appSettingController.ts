@@ -59,7 +59,7 @@ export const getAppSettings = async (request: FastifyRequest, reply: FastifyRepl
           const channels = await LiveChannelModel.find().lean();
           updatedItem.availableItems = channels.map((c: any) => c.name);
         } else if (updatedItem.id === 'popular-categories') {
-          const categories = await CategoryModel.find().lean();
+          const categories = await CategoryModel.find({ scope: { $ne: 'shots' } }).lean();
           updatedItem.availableItems = categories.map((c: any) => c.name);
         }
       }

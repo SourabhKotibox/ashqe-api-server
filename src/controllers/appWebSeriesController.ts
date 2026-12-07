@@ -2,6 +2,8 @@ import type { FastifyReply, FastifyRequest } from 'fastify';
 import mongoose from 'mongoose';
 import { TVShowModel } from '../models/TVShow';
 import { EpisodeModel } from '../models/Episode';
+import { BannerModel } from '../models/Banner';
+import { CategoryModel } from '../models/Category';
 import { logger } from '../lib/logger';
 import { buildShareUrl } from '../lib/config';
 import { isS3Configured, getS3PublicUrl } from '../lib/s3';
@@ -312,5 +314,88 @@ export const getVerticalExplore = async (request: FastifyRequest, reply: Fastify
   } catch (error: any) {
     logger.error({ error }, 'Error building vertical explore feed');
     return reply.status(500).send({ success: false, message: 'Failed to fetch explore feed.' });
+  }
+};
+
+/**
+ * GET /app/web-series/home
+ * Shorts page payload: admin-managed banners, admin-managed categories (each
+ * with its published vertical series), plus trending / latest rails.
+ */
+export const getShotsHome = async (request: FastifyRequest, reply: FastifyReply) => {
+  try {
+    const now = new Date();
+    const [resolve, userPlan] = await Promise.all([buildResolver(request), viewerPlan(request)]);
+
+    const [bannerRows, categoryRows, allSeries] = await Promise.all([
+      BannerModel.find({
+        placement: 'shots',
+        isActive: true,
+        $and: [
+          { $or: [{ startDate: { $exists: false } }, { startDate: null }, { startDate: { $lte: now } }] },
+          { $or: [{ endDate: { $exists: false } }, { endDate: null }, { endDate: { $gte: now } }] },
+        ],
+      })
+        .sort({ position: 1, createdAt: -1 })
+        .limit(12)
+        .lean(),
+      CategoryModel.find({ scope: 'shots', isActive: true }).sort({ order: 1, createdAt: 1 }).lean(),
+      TVShowModel.find(WEB_SERIES_FILTER)
+        .populate('genres', 'name')
+        .sort({ featured: -1, trending: -1, createdAt: -1 })
+        .limit(200)
+        .lean(),
+    ]);
+
+    const counts = await episodeCounts(allSeries.map((s: any) => s._id));
+    const mapped = new Map<string, any>();
+    for (const s of allSeries as any[]) {
+      mapped.set(s._id.toString(), {
+        ...mapSeries(s, resolve, userPlan, counts.get(s._id.toString()) || 0),
+        type: 'webSeries',
+        categoryIds: (s.categories || []).map((c: any) => c.toString()),
+      });
+    }
+
+    const banners = (bannerRows as any[])
+      .map((b) => {
+        const series = b.contentId ? mapped.get(b.contentId.toString()) : null;
+        if (!series) return null; // series unpublished/deleted -> hide banner
+        return {
+          id: b._id.toString(),
+          title: b.title || series.title,
+          subtitle: b.subtitle || series.shortDescription || '',
+          imageUrl: resolve(b.imageUrl) || series.bannerImage || series.posterImage,
+          ctaText: b.ctaText || 'Watch Now',
+          seriesId: series.id,
+          series,
+        };
+      })
+      .filter(Boolean);
+
+    const categories = (categoryRows as any[])
+      .map((c) => ({
+        id: c._id.toString(),
+        name: c.name,
+        slug: c.slug,
+        thumbnail: resolve(c.thumbnail),
+        series: [...mapped.values()].filter((s) => s.categoryIds.includes(c._id.toString())),
+      }))
+      .filter((c) => c.series.length > 0);
+
+    const all = [...mapped.values()];
+    return reply.send({
+      success: true,
+      data: {
+        banners,
+        categories,
+        trending: all.filter((s) => s.trending || s.featured).slice(0, 20),
+        latest: [...all].slice(0, 20),
+        total: all.length,
+      },
+    });
+  } catch (error: any) {
+    logger.error({ error }, 'Error building shots home');
+    return reply.status(500).send({ success: false, message: 'Failed to fetch shorts home.' });
   }
 };

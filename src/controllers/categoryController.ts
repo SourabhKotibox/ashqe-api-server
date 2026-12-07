@@ -63,7 +63,10 @@ export const listCategories = async (request: FastifyRequest, reply: FastifyRepl
     const limit = Math.min(100, Math.max(1, parseInt(query.limit || '20', 10)));
     const isAdminView = query.admin === 'true';
 
-    const filter: any = isAdminView ? {} : { isActive: true };
+    const scopeParam = (query as any).scope as string | undefined;
+    const scopeFilter =
+      scopeParam === 'all' ? {} : scopeParam === 'shots' ? { scope: 'shots' } : { scope: { $ne: 'shots' } };
+    const filter: any = isAdminView ? { ...scopeFilter } : { isActive: true, ...scopeFilter };
 
     const [categories, total] = await Promise.all([
       CategoryModel.find(filter)

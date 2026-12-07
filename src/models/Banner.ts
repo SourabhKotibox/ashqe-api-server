@@ -10,6 +10,8 @@ export interface IBanner extends Document {
   ctaLink?: string;
   contentId?: Types.ObjectId;
   type: 'hero' | 'featured' | 'promotional' | 'category';
+  /** Where the banner is shown. Missing/undefined means the main home page. */
+  placement?: 'home' | 'shots';
   contentType: 'movie' | 'tvShow' | 'webSeries';
   position: number;
   isActive: boolean;
@@ -39,6 +41,7 @@ const BannerSchema = new Schema<IBanner>(
       enum: ['hero', 'featured', 'promotional', 'category'],
       default: 'hero',
     },
+    placement: { type: String, enum: ['home', 'shots'], default: 'home', index: true },
     contentType: {
       type: String,
       enum: ['movie', 'tvShow', 'webSeries'],

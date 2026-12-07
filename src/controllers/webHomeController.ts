@@ -138,6 +138,7 @@ export const getWebHome = async (request: FastifyRequest, reply: FastifyReply) =
       // 0: Hero Banners from BannerModel (active, target platform: web)
       (async () => {
         const bannersRaw = await BannerModel.find({
+          placement: { $ne: 'shots' },
           isActive: true,
           targetPlatforms: 'web'
         }).sort({ position: 1, createdAt: -1 }).limit(10).lean();
