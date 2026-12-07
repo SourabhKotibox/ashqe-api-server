@@ -45,6 +45,78 @@ const mapSearchItem = (item: any, userPlan = 'free', type = 'movie') => {
   };
 };
 
+
+// ---- Pagination -------------------------------------------------------
+export const SEARCH_FIRST_PAGE_SIZE = 15;
+export const SEARCH_NEXT_PAGE_SIZE = 10;
+
+// Accepts ?offset=&limit= or ?page= (page 1 = 15 items, later pages = 10).
+export const resolveSearchPaging = (q: { offset?: string; limit?: string; page?: string }) => {
+  const toInt = (v?: string) => {
+    const n = parseInt(String(v ?? ''), 10);
+    return Number.isFinite(n) && n >= 0 ? n : NaN;
+  };
+  let offset = toInt(q.offset);
+  const page = toInt(q.page);
+  if (Number.isNaN(offset)) {
+    offset =
+      !Number.isNaN(page) && page > 1
+        ? SEARCH_FIRST_PAGE_SIZE + (page - 2) * SEARCH_NEXT_PAGE_SIZE
+        : 0;
+  }
+  let limit = toInt(q.limit);
+  if (Number.isNaN(limit) || limit < 1) {
+    limit = offset === 0 ? SEARCH_FIRST_PAGE_SIZE : SEARCH_NEXT_PAGE_SIZE;
+  }
+  limit = Math.min(limit, 50);
+  return { offset: Math.min(offset, 5000), limit };
+};
+
+const stableCompare = (a: any, b: any) => {
+  const dv = (b.views || 0) - (a.views || 0);
+  if (dv !== 0) return dv;
+  const dc = new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime();
+  if (dc !== 0) return dc;
+  return String(b.id).localeCompare(String(a.id));
+};
+
+// Merge movies + shows into one stable, popularity-sorted list and return the
+// requested window. Each source is fetched up to offset+limit rows (same sort),
+// so the merged window is exact.
+export const pagedMoviesAndShows = async (opts: {
+  movieFilter?: any | null;
+  showFilter?: any | null;
+  offset: number;
+  limit: number;
+  userPlan: string;
+}) => {
+  const { movieFilter, showFilter, offset, limit, userPlan } = opts;
+  const need = offset + limit;
+  const sort: any = { views: -1, createdAt: -1, _id: -1 };
+  const [movies, shows, movieTotal, showTotal] = await Promise.all([
+    movieFilter ? MovieModel.find(movieFilter).sort(sort).limit(need).lean() : [],
+    showFilter ? TVShowModel.find(showFilter).sort(sort).limit(need).lean() : [],
+    movieFilter ? MovieModel.countDocuments(movieFilter) : 0,
+    showFilter ? TVShowModel.countDocuments(showFilter) : 0,
+  ]);
+  const merged = [
+    ...(movies as any[]).map((m) => mapSearchItem(m, userPlan, 'movie')),
+    ...(shows as any[]).map((x) => mapSearchItem(x, userPlan, 'tvShow')),
+  ].sort(stableCompare);
+  const items = merged.slice(offset, offset + limit);
+  const total = movieTotal + showTotal;
+  return {
+    items,
+    pagination: {
+      offset,
+      limit,
+      total,
+      hasMore: offset + items.length < total,
+      nextOffset: offset + items.length,
+    },
+  };
+};
+
 export const getRecommendations = async (preferredLanguage: string, userPlan = 'free') => {
   // Resolve language ID for movies
   let targetLanguageId: mongoose.Types.ObjectId | null = null;
@@ -77,7 +149,8 @@ export const getRecommendations = async (preferredLanguage: string, userPlan = '
 
 export const getSearchPage = async (request: FastifyRequest, reply: FastifyReply) => {
   try {
-    const query = request.query as { q?: string };
+    const query = request.query as { q?: string; offset?: string; limit?: string; page?: string };
+    const { offset, limit } = resolveSearchPaging(query);
     const searchTerm = query.q?.trim() || '';
 
     const userId = getOptionalUserId(request);
@@ -103,39 +176,52 @@ export const getSearchPage = async (request: FastifyRequest, reply: FastifyReply
     }
 
     if (!searchTerm) {
-      // 1. Initial State: Return Trending Searches & Recommended For You
+      // Initial state: trending searches (first page only) + paged recommendations
+      let trendingSearches: string[] = [];
+      if (offset === 0) {
+        const [popularMovies, popularShows] = await Promise.all([
+          MovieModel.find({ status: 'published' })
+            .sort({ views: -1, likes: -1 })
+            .limit(6)
+            .select('title views likes')
+            .lean(),
+          TVShowModel.find({ status: 'published', ...excludeWebSeries })
+            .sort({ views: -1, likes: -1 })
+            .limit(6)
+            .select('title views likes')
+            .lean()
+        ]);
+        const allPopular = [...popularMovies, ...popularShows].sort((a: any, b: any) => {
+          return (b.views || 0) - (a.views || 0);
+        });
+        const trendingSearchesSet = new Set<string>();
+        allPopular.forEach(m => trendingSearchesSet.add(m.title));
+        trendingSearches = Array.from(trendingSearchesSet).slice(0, 6);
+      }
 
-      // A. Fetch Trending Searches (top viewed/liked movie and show titles)
-      const [popularMovies, popularShows] = await Promise.all([
-        MovieModel.find({ status: 'published' })
-          .sort({ views: -1, likes: -1 })
-          .limit(6)
-          .select('title views likes')
-          .lean(),
-        TVShowModel.find({ status: 'published', ...excludeWebSeries })
-          .sort({ views: -1, likes: -1 })
-          .limit(6)
-          .select('title views likes')
-          .lean()
-      ]);
-
-      const allPopular = [...popularMovies, ...popularShows].sort((a: any, b: any) => {
-        return (b.views || 0) - (a.views || 0);
+      let recLangId: mongoose.Types.ObjectId | null = null;
+      if (preferredLanguage) {
+        const langDoc = await LanguageModel.findOne({ name: new RegExp(`^${preferredLanguage}$`, 'i') }).lean();
+        if (langDoc) recLangId = langDoc._id as mongoose.Types.ObjectId;
+      }
+      const recFilter: any = { status: 'published', ...(recLangId ? { languages: recLangId } : {}) };
+      const paged = await pagedMoviesAndShows({
+        movieFilter: recFilter,
+        showFilter: { ...recFilter, ...excludeWebSeries },
+        offset,
+        limit,
+        userPlan,
       });
-
-      // Extract unique titles for trending searches
-      const trendingSearchesSet = new Set<string>();
-      allPopular.forEach(m => trendingSearchesSet.add(m.title));
-      const trendingSearches = Array.from(trendingSearchesSet).slice(0, 6);
-
-      const recommendations = await getRecommendations(preferredLanguage, userPlan);
 
       return reply.send({
         success: true,
         data: {
           isQueryEmpty: true,
           trendingSearches,
-          recommendations,
+          recommendations: paged.items,
+          pagination: paged.pagination,
+          hasMore: paged.pagination.hasMore,
+          total: paged.pagination.total,
         }
       });
     }
@@ -179,25 +265,20 @@ export const getSearchPage = async (request: FastifyRequest, reply: FastifyReply
     const movieFilter: any = isMovieSearch ? { ...baseFilter, $or: [{}] } : baseFilter;
     const showFilter: any = isShowSearch ? { ...baseFilter, $or: [{}] } : baseFilter;
 
-    let matchedMovies: any[] = [];
-    let matchedShows: any[] = [];
-
-    if (!isShowSearch) {
-      matchedMovies = await MovieModel.find(movieFilter).limit(20).lean();
-    }
-    if (!isMovieSearch) {
-      matchedShows = await TVShowModel.find({ ...showFilter, ...excludeWebSeries }).limit(20).lean();
-    }
-
-    const results = [
-      ...matchedMovies.map(m => mapSearchItem(m, userPlan, 'movie')),
-      ...matchedShows.map(s => mapSearchItem(s, userPlan, 'tvShow'))
-    ];
+    const paged = await pagedMoviesAndShows({
+      movieFilter: isShowSearch ? null : movieFilter,
+      showFilter: isMovieSearch ? null : { ...showFilter, ...excludeWebSeries },
+      offset,
+      limit,
+      userPlan,
+    });
+    const results = paged.items;
 
     // Shorts (vertical series): kept in their own list so regular result
     // rendering is unchanged. Matches series fields, genres, or an episode title.
     let shorts: any[] = [];
-    if (!isMovieSearch) {
+    // Shorts are returned on the first page only (own list, not paginated)
+    if (!isMovieSearch && offset === 0) {
       const episodeHits: any[] = await EpisodeModel.find({ title: regex, processingStatus: 'ready' })
         .select('tvShowId title')
         .limit(60)
@@ -225,10 +306,7 @@ export const getSearchPage = async (request: FastifyRequest, reply: FastifyReply
       }));
     }
 
-    // Sort search results by views/popularity
-    results.sort((a, b) => b.views - a.views);
-
-    if (results.length === 0 && shorts.length === 0) {
+    if (results.length === 0 && shorts.length === 0 && offset === 0) {
       const recommendations = await getRecommendations(preferredLanguage, userPlan);
       return reply.send({
         success: true,
@@ -246,7 +324,10 @@ export const getSearchPage = async (request: FastifyRequest, reply: FastifyReply
       data: {
         isQueryEmpty: false,
         results,
-        shorts
+        shorts,
+        pagination: paged.pagination,
+        hasMore: paged.pagination.hasMore,
+        total: paged.pagination.total,
       }
     });
 

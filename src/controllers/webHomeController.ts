@@ -2,6 +2,7 @@ import type { FastifyReply, FastifyRequest } from 'fastify';
 import { MovieModel } from '../models/Movie';
 import { TVShowModel } from '../models/TVShow';
 import { GenreModel } from '../models/Genre';
+import { CategoryModel } from '../models/Category';
 import { BannerModel } from '../models/Banner';
 import { logger } from '../lib/logger';
 import { isContentLocked } from '../lib/subscriptionAccess';
@@ -116,6 +117,37 @@ const mapContentItem = (item: any, _isHero = false) => {
 let homeCacheData: any = null;
 let homeCacheTime = 0;
 const CACHE_TTL = 120000; // 2 minutes
+
+
+/** Shorts page block for the web home: admin banners (placement 'shots') + Shorts categories with their series. */
+const buildWebShorts = async (verticalSeries: any[]) => {
+  try {
+    const [bannerRows, categoryRows]: any[] = await Promise.all([
+      BannerModel.find({ placement: 'shots', isActive: true, targetPlatforms: 'web' }).sort({ position: 1, createdAt: -1 }).limit(10).lean(),
+      CategoryModel.find({ scope: 'shots', isActive: true }).sort({ order: 1, createdAt: 1 }).lean(),
+    ]);
+    const byId = new Map(verticalSeries.map((s: any) => [String(s.id), s]));
+    const banners = bannerRows
+      .map((b: any) => {
+        const series = b.contentId ? byId.get(String(b.contentId)) : null;
+        if (!series) return null;
+        return { id: String(b._id), title: b.title || series.title, subtitle: b.subtitle || '', image: resolveMediaUrl(b.imageUrl || ''), ctaText: b.ctaText || 'Watch Now', series };
+      })
+      .filter(Boolean);
+    const catSeries: any[] = await TVShowModel.find({ status: 'published', ...onlyWebSeries, categories: { $in: categoryRows.map((c: any) => c._id) } }).select('_id categories').lean();
+    const categories = categoryRows
+      .map((c: any) => ({
+        id: String(c._id),
+        name: c.name,
+        slug: c.slug,
+        series: catSeries.filter((s: any) => (s.categories || []).some((x: any) => String(x) === String(c._id))).map((s: any) => byId.get(String(s._id))).filter(Boolean),
+      }))
+      .filter((c: any) => c.series.length > 0);
+    return { banners, categories };
+  } catch {
+    return { banners: [], categories: [] };
+  }
+};
 
 export const getWebHome = async (request: FastifyRequest, reply: FastifyReply) => {
   try {
@@ -317,6 +349,7 @@ export const getWebHome = async (request: FastifyRequest, reply: FastifyReply) =
         dramaMovies,
         tvShows,
         verticalSeries,
+        shorts: await buildWebShorts(verticalSeries),
       }
     };
 

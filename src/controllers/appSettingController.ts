@@ -189,10 +189,14 @@ export const getHomeTabs = async (request: FastifyRequest, reply: FastifyReply) 
     const appSetting = await AppSettingModel.findOne({ key: 'home-tabs-config' });
     let tabs: any[] = appSetting?.value || [
       { id: 'movie', name: 'Movies' },
-      { id: 'webseries', name: 'Web Series' }
+      { id: 'webseries', name: 'Web Series' },
+      { id: 'verticalseries', name: 'Shorts' }
     ];
     if (!tabs.find((t: any) => t.id === 'webseries')) {
       tabs.push({ id: 'webseries', name: 'Web Series' });
+    }
+    if (!tabs.find((t: any) => t.id === 'verticalseries')) {
+      tabs.push({ id: 'verticalseries', name: 'Shorts' });
     }
     return reply.send({ success: true, data: tabs });
   } catch (error: any) {

@@ -66,8 +66,9 @@ const mapContentItem = (
     thumbnail: resolveUrl(item.thumbnail),
     bannerImage: resolveUrl(item.bannerImage),
     posterImage: resolveUrl(item.posterImage),
-    type,
-    contentType: type === 'show' ? 'tvShow' : 'movie',
+    type: item.contentType === 'webSeries' ? 'webSeries' : type,
+    contentType: item.contentType === 'webSeries' ? 'webSeries' : type === 'show' ? 'tvShow' : 'movie',
+    ...(item.contentType === 'webSeries' ? { isShort: true, orientation: item.orientation || 'portrait' } : {}),
     genres: (item.genres || []).map((g: any) => g.name || g),
     genresText: (item.genres || []).map((g: any) => g.name || g).join(' & '),
     languages: (item.languages || []).map((l: any) => l.name || l),
@@ -176,7 +177,7 @@ export const getHomePage = async (request: FastifyRequest, reply: FastifyReply) 
       tab?: string;
     };
 
-    const requestedTab = query.tab || 'all';
+    const requestedTab = query.tab === 'shorts' ? 'verticalseries' : (query.tab || 'all');
 
     const { userId, profileId } = getAuthData(request);
 
@@ -278,6 +279,10 @@ export const getHomePage = async (request: FastifyRequest, reply: FastifyReply) 
       let allowManualMovies = true;
       let allowManualShows = true;
 
+      if (section.contentType === 'verticalseries' || requestedTab === 'verticalseries') {
+          allowDynamicMovies = false;
+          allowManualMovies = false;
+      }
       if (!mediaTypeFilter) {
           if (section.contentType === 'movie') allowDynamicShows = false;
           if (section.contentType === 'webseries' || section.contentType === 'tvshow') allowDynamicMovies = false;
@@ -472,7 +477,7 @@ export const getHomePage = async (request: FastifyRequest, reply: FastifyReply) 
 
     // Get Custom Tab Name
     const appSetting = await AppSettingModel.findOne({ key: 'home-tabs-config' }).lean();
-    let tabName = requestedTab === 'webseries' || requestedTab === 'tvshow' ? 'Web Series' : (requestedTab === 'all' ? 'Home' : 'Movies');
+    let tabName = requestedTab === 'verticalseries' ? 'Shorts' : requestedTab === 'webseries' || requestedTab === 'tvshow' ? 'Web Series' : (requestedTab === 'all' ? 'Home' : 'Movies');
     if (appSetting && appSetting.value && Array.isArray(appSetting.value)) {
       const configKey = requestedTab === 'all' ? 'movie' : requestedTab;
       const tabConfig = appSetting.value.find((t: any) => t.id === configKey);
@@ -504,7 +509,7 @@ export const getAppBanners = async (request: FastifyRequest, reply: FastifyReply
       tab?: string;
     };
 
-    const requestedTab = query.tab || 'all';
+    const requestedTab = query.tab === 'shorts' ? 'verticalseries' : (query.tab || 'all');
     const platform = query.platform || 'mobile';
     const limit = Math.min(20, Math.max(1, Number(query.limit || 10)));
     const now = new Date();
@@ -518,7 +523,7 @@ export const getAppBanners = async (request: FastifyRequest, reply: FastifyReply
     else if (requestedTab === 'verticalseries') contentTypes = ['webSeries'];
 
     const bannersRaw = await BannerModel.find({
-      placement: { $ne: 'shots' },
+      ...(requestedTab === 'verticalseries' ? {} : { placement: { $ne: 'shots' } }),
       isActive: true,
       targetPlatforms: platform,
       contentType: { $in: contentTypes },
