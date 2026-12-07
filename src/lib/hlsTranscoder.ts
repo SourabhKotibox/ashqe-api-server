@@ -129,6 +129,7 @@ async function transcodeWithMediaConvert(mediaFile: any): Promise<void> {
     mediaFileId: mediaFile._id.toString(),
     s3Key: String(s3Key).replace(/^\/+/, ''),
     sourceHeight: mediaFile.height || 1080,
+    sourceWidth: mediaFile.width || undefined,
   });
 
   mediaFile.mediaConvertJobId = jobId;
@@ -143,7 +144,8 @@ async function transcodeWithMediaConvert(mediaFile: any): Promise<void> {
   // Destination was s3://bucket/hls/{id}/master → master.m3u8
   const masterUrl = `${base}/${outputPrefix}/master.m3u8`;
 
-  const height = mediaFile.height || 1080;
+  const isPortrait = !!mediaFile.width && !!mediaFile.height && mediaFile.height > mediaFile.width;
+  const height = isPortrait ? mediaFile.width : mediaFile.height || 1080;
   const awsQualities = [
     { quality: '360p', height: 360, bitrate: 1000 },
     { quality: '480p', height: 480, bitrate: 1800 },
@@ -157,7 +159,9 @@ async function transcodeWithMediaConvert(mediaFile: any): Promise<void> {
       url: masterUrl,
       filePath: masterUrl,
       bitrate: q.bitrate,
-      resolution: `${Math.round((q.height * 16) / 9)}x${q.height}`,
+      resolution: isPortrait
+        ? `${q.height}x${Math.round((q.height * mediaFile.height) / mediaFile.width / 2) * 2}`
+        : `${Math.round((q.height * 16) / 9)}x${q.height}`,
     })
   );
 
@@ -215,7 +219,19 @@ async function transcodeLocalFfmpeg(
     }
     await mediaFile.save();
 
-    const applicablePresets = pickLocalPresets(info.height, Number(mediaFile.fileSize) || 0);
+    // Vertical (9:16) sources are laddered on their short side so a 1080x1920
+    // clip keeps 1080p sharpness instead of shrinking to 608x1080.
+    const isPortrait = info.width > 0 && info.height > info.width;
+    const shortSide = isPortrait ? info.width : info.height;
+    const applicablePresets = pickLocalPresets(shortSide, Number(mediaFile.fileSize) || 0);
+    const outputSize = (presetHeight: number) => {
+      if (!isPortrait) {
+        return `${Math.round(info.width * (presetHeight / (info.height || presetHeight)))}x${presetHeight}`;
+      }
+      const w = Math.round(presetHeight / 2) * 2;
+      const h = Math.round((presetHeight * info.height) / (info.width || presetHeight) / 2) * 2;
+      return `${w}x${h}`;
+    };
 
     const hlsOutputDir = path.join(UPLOADS_ROOT, 'hls', mediaFile._id.toString());
     if (!fs.existsSync(hlsOutputDir)) fs.mkdirSync(hlsOutputDir, { recursive: true });
@@ -240,7 +256,7 @@ async function transcodeLocalFfmpeg(
             '-hls_time', '6',
             '-hls_list_size', '0',
             '-hls_segment_filename', segmentPattern,
-            '-vf', `scale=-2:${preset.height}`,
+            '-vf', isPortrait ? `scale=${preset.height}:-2` : `scale=-2:${preset.height}`,
             '-b:v', `${preset.bitrate}k`,
             '-maxrate', `${preset.bitrate * 1.5}k`,
             '-bufsize', `${preset.bitrate * 2}k`,
@@ -259,7 +275,7 @@ async function transcodeLocalFfmpeg(
         url: `/uploads/hls/${mediaFile._id.toString()}/${preset.quality}/index.m3u8`,
         filePath: `/uploads/hls/${mediaFile._id.toString()}/${preset.quality}/index.m3u8`,
         bitrate: preset.bitrate,
-        resolution: `${Math.round(info.width * (preset.height / (info.height || preset.height)))}x${preset.height}`,
+        resolution: outputSize(preset.height),
       } as IHlsQuality;
     };
 

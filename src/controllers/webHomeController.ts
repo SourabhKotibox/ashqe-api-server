@@ -2,9 +2,11 @@ import type { FastifyReply, FastifyRequest } from 'fastify';
 import { MovieModel } from '../models/Movie';
 import { TVShowModel } from '../models/TVShow';
 import { GenreModel } from '../models/Genre';
+import { CategoryModel } from '../models/Category';
 import { BannerModel } from '../models/Banner';
 import { logger } from '../lib/logger';
 import { isContentLocked } from '../lib/subscriptionAccess';
+import { excludeWebSeries, onlyWebSeries } from '../lib/webSeriesScope';
 
 const S3_PUBLIC_BASE =
   (process.env.AWS_S3_PUBLIC_BASE_URL || 'https://ashqe-bucket-v1.s3.ap-south-1.amazonaws.com').replace(/\/$/, '');
@@ -50,6 +52,7 @@ const isShowItem = (item: any) =>
   item?._webKind === 'show' ||
   item?.contentType === 'tvShow' ||
   item?.contentType === 'show' ||
+  item?.contentType === 'webSeries' ||
   item?.type === 'show';
 
 const tagKind = (items: any[], kind: 'movie' | 'show') =>
@@ -86,8 +89,8 @@ const mapContentItem = (item: any, _isHero = false) => {
     title: item.title,
     poster: resolveMediaUrl(item.posterImage || item.thumbnail || ''),
     backdrop: resolveMediaUrl(item.bannerImage || item.thumbnail || ''),
-    type: isShow ? 'show' : 'movie',
-    contentType: isShow ? 'tvShow' : 'movie',
+    type: item.contentType === 'webSeries' ? 'webSeries' : isShow ? 'show' : 'movie',
+    contentType: item.contentType === 'webSeries' ? 'webSeries' : isShow ? 'tvShow' : 'movie',
     year: item.year?.toString() || new Date(item.createdAt).getFullYear().toString(),
     createdAt: item.createdAt ? new Date(item.createdAt).toISOString() : undefined,
     duration: formatDuration(item.duration),
@@ -115,6 +118,37 @@ let homeCacheData: any = null;
 let homeCacheTime = 0;
 const CACHE_TTL = 120000; // 2 minutes
 
+
+/** Shorts page block for the web home: admin banners (placement 'shots') + Shorts categories with their series. */
+const buildWebShorts = async (verticalSeries: any[]) => {
+  try {
+    const [bannerRows, categoryRows]: any[] = await Promise.all([
+      BannerModel.find({ placement: 'shots', isActive: true, targetPlatforms: 'web' }).sort({ position: 1, createdAt: -1 }).limit(10).lean(),
+      CategoryModel.find({ scope: 'shots', isActive: true }).sort({ order: 1, createdAt: 1 }).lean(),
+    ]);
+    const byId = new Map(verticalSeries.map((s: any) => [String(s.id), s]));
+    const banners = bannerRows
+      .map((b: any) => {
+        const series = b.contentId ? byId.get(String(b.contentId)) : null;
+        if (!series) return null;
+        return { id: String(b._id), title: b.title || series.title, subtitle: b.subtitle || '', image: resolveMediaUrl(b.imageUrl || ''), ctaText: b.ctaText || 'Watch Now', series };
+      })
+      .filter(Boolean);
+    const catSeries: any[] = await TVShowModel.find({ status: 'published', ...onlyWebSeries, categories: { $in: categoryRows.map((c: any) => c._id) } }).select('_id categories').lean();
+    const categories = categoryRows
+      .map((c: any) => ({
+        id: String(c._id),
+        name: c.name,
+        slug: c.slug,
+        series: catSeries.filter((s: any) => (s.categories || []).some((x: any) => String(x) === String(c._id))).map((s: any) => byId.get(String(s._id))).filter(Boolean),
+      }))
+      .filter((c: any) => c.series.length > 0);
+    return { banners, categories };
+  } catch {
+    return { banners: [], categories: [] };
+  }
+};
+
 export const getWebHome = async (request: FastifyRequest, reply: FastifyReply) => {
   try {
     const now = Date.now();
@@ -136,6 +170,7 @@ export const getWebHome = async (request: FastifyRequest, reply: FastifyReply) =
       // 0: Hero Banners from BannerModel (active, target platform: web)
       (async () => {
         const bannersRaw = await BannerModel.find({
+          placement: { $ne: 'shots' },
           isActive: true,
           targetPlatforms: 'web'
         }).sort({ position: 1, createdAt: -1 }).limit(10).lean();
@@ -143,7 +178,7 @@ export const getWebHome = async (request: FastifyRequest, reply: FastifyReply) =
         const contentIds = bannersRaw.map(b => b.contentId).filter(Boolean);
         const [movies, tvShows] = await Promise.all([
           MovieModel.find({ _id: { $in: contentIds } }).populate('genres', 'name').lean(),
-          TVShowModel.find({ _id: { $in: contentIds } }).populate('genres', 'name').lean()
+          TVShowModel.find({ _id: { $in: contentIds }, ...excludeWebSeries }).populate('genres', 'name').lean()
         ]);
 
         const contentMap = new Map();
@@ -216,13 +251,13 @@ export const getWebHome = async (request: FastifyRequest, reply: FastifyReply) =
       })(),
       // 1-2: Trending movies + series
       MovieModel.find({ status: 'published', trending: true }).sort({ views: -1, createdAt: -1 }).select(selectFields).limit(10).populate('genres', 'name').lean(),
-      TVShowModel.find({ status: 'published', trending: true }).sort({ views: -1, createdAt: -1 }).select(selectFields).limit(10).populate('genres', 'name').lean(),
+      TVShowModel.find({ status: 'published', trending: true, ...excludeWebSeries }).sort({ views: -1, createdAt: -1 }).select(selectFields).limit(10).populate('genres', 'name').lean(),
       // 3-4: New releases movies + series
       MovieModel.find({ status: 'published', isNewContent: true }).sort({ createdAt: -1 }).select(selectFields).limit(10).populate('genres', 'name').lean(),
-      TVShowModel.find({ status: 'published', isNewContent: true }).sort({ createdAt: -1 }).select(selectFields).limit(10).populate('genres', 'name').lean(),
+      TVShowModel.find({ status: 'published', isNewContent: true, ...excludeWebSeries }).sort({ createdAt: -1 }).select(selectFields).limit(10).populate('genres', 'name').lean(),
       // 5-6: Top rated movies + series
       MovieModel.find({ status: 'published' }).sort({ imdbRating: -1, views: -1 }).select(selectFields).limit(10).populate('genres', 'name').lean(),
-      TVShowModel.find({ status: 'published' }).sort({ imdbRating: -1, views: -1 }).select(selectFields).limit(10).populate('genres', 'name').lean(),
+      TVShowModel.find({ status: 'published', ...excludeWebSeries }).sort({ imdbRating: -1, views: -1 }).select(selectFields).limit(10).populate('genres', 'name').lean(),
       // 7: Action Movies
       actionGenre
         ? MovieModel.find({ status: 'published', genres: actionGenre._id }).sort({ views: -1 }).select(selectFields).limit(10).populate('genres', 'name').lean()
@@ -232,7 +267,9 @@ export const getWebHome = async (request: FastifyRequest, reply: FastifyReply) =
         ? MovieModel.find({ status: 'published', genres: dramaGenre._id }).sort({ views: -1 }).select(selectFields).limit(10).populate('genres', 'name').lean()
         : Promise.resolve([]),
       // 9: All published series (web series page featured row)
-      TVShowModel.find({ status: 'published' }).sort({ views: -1, createdAt: -1 }).select(selectFields).limit(20).populate('genres', 'name').lean(),
+      TVShowModel.find({ status: 'published', ...excludeWebSeries }).sort({ views: -1, createdAt: -1 }).select(selectFields).limit(20).populate('genres', 'name').lean(),
+      // 10: Vertical (9:16) web series rail
+      TVShowModel.find({ status: 'published', ...onlyWebSeries }).sort({ featured: -1, views: -1, createdAt: -1 }).select(selectFields).limit(20).populate('genres', 'name').lean(),
     ];
 
     const results = await Promise.all(queries);
@@ -248,6 +285,7 @@ export const getWebHome = async (request: FastifyRequest, reply: FastifyReply) =
     const actionMoviesRaw = results[7] as any[];
     const dramaMoviesRaw = results[8] as any[];
     const tvShowsRaw = results[9] as any[];
+    const verticalSeriesRaw = results[10] as any[];
 
     const byViews = (a: any, b: any) => (b.views || 0) - (a.views || 0) || +new Date(b.createdAt) - +new Date(a.createdAt);
     const byCreated = (a: any, b: any) => +new Date(b.createdAt) - +new Date(a.createdAt);
@@ -260,6 +298,7 @@ export const getWebHome = async (request: FastifyRequest, reply: FastifyReply) =
     const actionMovies = actionMoviesRaw.map((m: any) => mapContentItem(m));
     const dramaMovies = dramaMoviesRaw.map((m: any) => mapContentItem(m));
     const tvShows = tagKind(tvShowsRaw, 'show').map((m: any) => mapContentItem(m));
+    const verticalSeries = (verticalSeriesRaw || []).map((m: any) => mapContentItem({ ...m, contentType: 'webSeries' }));
 
     // Fallbacks so New & Hot / Trending never render empty when flags are sparse
     if (newReleases.length === 0 && topRated.length > 0) {
@@ -309,6 +348,8 @@ export const getWebHome = async (request: FastifyRequest, reply: FastifyReply) =
         actionMovies,
         dramaMovies,
         tvShows,
+        verticalSeries,
+        shorts: await buildWebShorts(verticalSeries),
       }
     };
 
@@ -328,7 +369,7 @@ export const getWebAllContent = async (request: FastifyRequest, reply: FastifyRe
     const selectFields = 'title description shortDescription thumbnail bannerImage posterImage year rating ageRating duration imdbRating createdAt featured trending isNewContent views genres languages trailerUrl hlsUrl videoUrl planRequired totalSeasons';
     const [moviesRaw, showsRaw] = await Promise.all([
       MovieModel.find({ status: 'published' }).select(selectFields).limit(300).sort({ createdAt: -1 }).populate('genres', 'name').lean(),
-      TVShowModel.find({ status: 'published' }).select(selectFields).limit(300).sort({ createdAt: -1 }).populate('genres', 'name').lean(),
+      TVShowModel.find({ status: 'published', ...excludeWebSeries }).select(selectFields).limit(300).sort({ createdAt: -1 }).populate('genres', 'name').lean(),
     ]);
     const movies = tagKind(moviesRaw, 'movie').map((m: any) => mapContentItem(m));
     const tvShows = tagKind(showsRaw, 'show').map((m: any) => mapContentItem(m));

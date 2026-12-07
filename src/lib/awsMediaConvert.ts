@@ -85,6 +85,8 @@ export async function startMediaConvertHlsJob(opts: {
   mediaFileId: string;
   s3Key: string;
   sourceHeight?: number;
+  /** When the source is portrait (height > width) the ladder runs on width. */
+  sourceWidth?: number;
 }): Promise<{ jobId: string; outputPrefix: string }> {
   const settings = await getS3Settings();
   const roleArn = process.env.AWS_MEDIACONVERT_ROLE_ARN!;
@@ -93,13 +95,16 @@ export async function startMediaConvertHlsJob(opts: {
 
   const inputS3 = `s3://${settings.bucket}/${opts.s3Key.replace(/^\/+/, '')}`;
   const outputPrefix = `hls/${opts.mediaFileId}`;
-  const qualities = filterLadder(opts.sourceHeight || 1080);
+  const isPortrait =
+    !!opts.sourceWidth && !!opts.sourceHeight && opts.sourceHeight > opts.sourceWidth;
+  const qualities = filterLadder(isPortrait ? opts.sourceWidth! : opts.sourceHeight || 1080);
 
   const outputs = qualities.map((q) => ({
     NameModifier: `_${q.name}`,
     ContainerSettings: { Container: 'M3U8' as const },
     VideoDescription: {
-      Height: q.height,
+      // Set only one side; MediaConvert keeps the source aspect ratio for the other.
+      ...(isPortrait ? { Width: q.height } : { Height: q.height }),
       ScalingBehavior: 'DEFAULT' as const,
       CodecSettings: {
         Codec: 'H_264' as const,

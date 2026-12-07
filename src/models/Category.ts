@@ -13,6 +13,8 @@ export interface ICategory extends Document {
   isActive: boolean;
   isFeatured: boolean;
   order: number;
+  /** 'shots' categories only exist on the Shorts (vertical series) page. */
+  scope?: 'general' | 'shots';
   parentCategory?: mongoose.Types.ObjectId;
   createdAt: Date;
   updatedAt: Date;
@@ -31,6 +33,7 @@ const CategorySchema = new Schema<ICategory>(
     isActive: { type: Boolean, default: true },
     isFeatured: { type: Boolean, default: false },
     order: { type: Number, default: 0 },
+    scope: { type: String, enum: ['general', 'shots'], default: 'general', index: true },
     parentCategory: { type: Schema.Types.ObjectId, ref: 'Category' },
   },
   { timestamps: true, toJSON: { virtuals: true }, toObject: { virtuals: true } }

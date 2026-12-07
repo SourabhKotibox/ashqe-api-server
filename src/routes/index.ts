@@ -32,6 +32,7 @@ import likeRoutes from './like';
 import watchRoutes from './watch';
 import shareRoutes from './share';
 import wishlistRoutes from './wishlist';
+import shortsUserRoutes from './shortsUser';
 import appProfileRoutes from './appProfile';
 import downloadRoutes from './download';
 import webDownloadRoutes from './webDownload';
@@ -48,6 +49,8 @@ import { getWebBrowse } from '../controllers/webBrowseController';
 import { getWebDetail } from '../controllers/webDetailController';
 import { getMovieDetail } from '../controllers/appMovieController';
 import { getSeriesDetail } from '../controllers/appSeriesController';
+import { listWebSeries, getWebSeriesFeed, getWebSeriesDetail, getVerticalExplore, getShotsHome } from '../controllers/appWebSeriesController';
+import webSeriesRoutes from './webSeries';
 import adRoutes from './ad';
 import adminNotificationsRoutes from './adminNotifications';
 import reviewRoutes from './review';
@@ -91,6 +94,7 @@ const router: FastifyPluginAsync = async (fastify) => {
   fastify.register(movieRoutes, { prefix: '/movies' });
   fastify.register(tvShowRoutes, { prefix: '/tv-shows' });
   fastify.register(episodeRoutes, { prefix: '/episodes' });
+  fastify.register(webSeriesRoutes, { prefix: '/web-series' });
   fastify.register(adminUsersRoutes, { prefix: '/admin-users' });
   fastify.register(sectionsRoutes, { prefix: '/sections' });
   fastify.register(countriesRoutes, { prefix: '/countries' });
@@ -116,6 +120,7 @@ const router: FastifyPluginAsync = async (fastify) => {
 
   // Wishlist route
   fastify.register(wishlistRoutes, { prefix: '/app' });
+  fastify.register(shortsUserRoutes, { prefix: '/app/web-series' });
 
   // App Profile / Settings route
   fastify.register(appProfileRoutes, { prefix: '/app' });
@@ -140,6 +145,13 @@ const router: FastifyPluginAsync = async (fastify) => {
   // Mobile movie detail page
   fastify.get('/app/movies/:id', getMovieDetail);
   fastify.get('/app/series/:id', getSeriesDetail);
+
+  // Vertical web series (reels-style player in the app)
+  fastify.get('/app/web-series', listWebSeries);
+  fastify.get('/app/web-series/feed', getWebSeriesFeed);
+  fastify.get('/app/web-series/home', getShotsHome);
+  fastify.get('/app/explore', getVerticalExplore);
+  fastify.get('/app/web-series/:id', getWebSeriesDetail);
 
   // Home page route for app (layout/sections only — no banners)
   fastify.get('/home', getHomePage);

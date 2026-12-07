@@ -126,6 +126,43 @@ const filterQualitiesByResolution = (
   ladder: typeof HLS_QUALITY_LADDER
 ) => ladder.filter((q) => q.height <= sourceHeight);
 
+/** One output rendition: the ladder rung plus the exact ffmpeg scale and playlist resolution. */
+export type HlsRendition = (typeof HLS_QUALITY_LADDER)[number] & { scale: string; resolution: string };
+
+const even = (n: number) => Math.max(2, Math.round(n / 2) * 2);
+
+/**
+ * Orientation-aware rendition plan.
+ * Landscape (or unknown) sources keep the original 16:9 ladder exactly.
+ * Portrait sources (vertical web series, 9:16 reels) are laddered on their
+ * short side (width), so a 1080x1920 clip becomes 1080x1920 / 720x1280 / ...
+ * instead of being squashed into a 1920x1080 frame.
+ */
+export const planHlsRenditions = (
+  source: { width: number; height: number } | null,
+  ladder: typeof HLS_QUALITY_LADDER = HLS_QUALITY_LADDER
+): HlsRendition[] => {
+  const isPortrait = !!source && source.width > 0 && source.height > source.width;
+  if (!isPortrait) {
+    const sourceHeight = source?.height || 2160; // assume max if detection fails
+    let picked = filterQualitiesByResolution(sourceHeight, ladder);
+    if (!picked.length) picked = [ladder[0]];
+    return picked.map((q) => ({
+      ...q,
+      scale: `${q.width}:${q.height}`,
+      resolution: RESOLUTION_MAP[q.name as QualityName],
+    }));
+  }
+  const { width, height } = source!;
+  let picked = ladder.filter((q) => q.height <= width);
+  if (!picked.length) picked = [ladder[0]];
+  return picked.map((q) => {
+    const outW = even(q.height);
+    const outH = even((q.height * height) / width);
+    return { ...q, scale: `${outW}:${outH}`, resolution: `${outW}x${outH}` };
+  });
+};
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Core HLS Transcoder — Single-pass multi-variant FFmpeg (local storage)
 // ─────────────────────────────────────────────────────────────────────────────
@@ -168,9 +205,12 @@ export const transcodeHlsMultiResolution = async (options: {
 
   // ── Detect source resolution & filter quality ladder ───────────────────
   const sourceRes = await probeResolution(ffmpegInput);
-  const sourceHeight = sourceRes?.height ?? 2160; // assume max if detection fails
-  const qualities = filterQualitiesByResolution(sourceHeight, HLS_QUALITY_LADDER);
-  logger.info({ id, sourceHeight, qualityCount: qualities.length }, 'Starting HLS transcoding');
+  const qualities = planHlsRenditions(sourceRes, HLS_QUALITY_LADDER);
+  const orientation = sourceRes && sourceRes.height > sourceRes.width ? 'portrait' : 'landscape';
+  logger.info(
+    { id, sourceWidth: sourceRes?.width, sourceHeight: sourceRes?.height, orientation, qualityCount: qualities.length },
+    'Starting HLS transcoding'
+  );
 
   // ── Build single-pass FFmpeg args ───────────────────────────────────────
   const args: string[] = ['-y'];
@@ -187,7 +227,7 @@ export const transcodeHlsMultiResolution = async (options: {
   // Build filter_complex: split video and scale each output stream
   const n = qualities.length;
   const splitOutputs = qualities.map((_, i) => `[temp${i}]`).join('');
-  const scaleFilters = qualities.map((q, i) => `[temp${i}]scale=${q.width}:${q.height}[v${i}]`).join(';');
+  const scaleFilters = qualities.map((q, i) => `[temp${i}]scale=${q.scale}[v${i}]`).join(';');
   const filterComplexString = `[0:v]split=${n}${splitOutputs};${scaleFilters}`;
   args.push('-filter_complex', filterComplexString);
 
@@ -248,7 +288,7 @@ export const transcodeHlsMultiResolution = async (options: {
 const transcodeHlsSequential = async (opts: {
   startSeconds?: number;
   duration?: number;
-  qualities: ReadonlyArray<typeof HLS_QUALITY_LADDER[number]>;
+  qualities: ReadonlyArray<HlsRendition>;
   hlsFolder: string;
   localUrlBase: string;
   ffmpegInput: string;
@@ -266,7 +306,7 @@ const transcodeHlsSequential = async (opts: {
     if (duration !== undefined && duration > 0) args.push('-t', String(duration));
 
     args.push(
-      '-vf',           `scale=${q.width}:${q.height}`,
+      '-vf',           `scale=${q.scale}`,
       '-c:v',          'libx264',
       '-b:v',          q.bitrate,
       '-maxrate',      q.maxrate,
@@ -302,12 +342,12 @@ const transcodeHlsSequential = async (opts: {
 // ─────────────────────────────────────────────────────────────────────────────
 const writeMasterPlaylist = (
   hlsFolder: string,
-  qualities: ReadonlyArray<typeof HLS_QUALITY_LADDER[number]>
+  qualities: ReadonlyArray<HlsRendition>
 ) => {
   const masterLines = ['#EXTM3U', '#EXT-X-VERSION:3'];
   for (const q of qualities) {
     const bandwidth  = BANDWIDTH_MAP[q.name as QualityName];
-    const resolution = RESOLUTION_MAP[q.name as QualityName];
+    const resolution = q.resolution || RESOLUTION_MAP[q.name as QualityName];
     masterLines.push(
       `#EXT-X-STREAM-INF:BANDWIDTH=${bandwidth},RESOLUTION=${resolution},NAME="${q.name}"`,
       `${q.name}/playlist.m3u8`,

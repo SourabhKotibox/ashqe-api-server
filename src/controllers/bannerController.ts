@@ -132,7 +132,7 @@ const populateBannersContent = async (banners: any[]) => {
 
 const resequenceBanners = async (movedBannerId?: string, targetPosition?: number) => {
   try {
-    const banners = await BannerModel.find().sort({ position: 1, updatedAt: -1 });
+    const banners = await BannerModel.find({ placement: { $ne: 'shots' } }).sort({ position: 1, updatedAt: -1 });
     let currentPos = 1;
     for (const banner of banners) {
       if (movedBannerId && banner._id.toString() === movedBannerId) {
@@ -221,8 +221,9 @@ export const listBanners = async (request: FastifyRequest, reply: FastifyReply) 
     const now = new Date();
     const isAdminView = parseBool(query.admin, false);
     const filter: any = isAdminView
-      ? {}
+      ? { placement: { $ne: 'shots' } }
       : {
+          placement: { $ne: 'shots' },
           isActive: true,
           $and: [
             { $or: [{ startDate: { $exists: false } }, { startDate: { $lte: now } }] },

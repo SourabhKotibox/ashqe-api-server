@@ -3,6 +3,7 @@ import { MovieModel } from '../models/Movie';
 import { TVShowModel } from '../models/TVShow';
 import { GenreModel } from '../models/Genre';
 import { logger } from '../lib/logger';
+import { excludeWebSeries } from '../lib/webSeriesScope';
 
 // Standardized mapping for website ContentItem
 const mapContentItem = (item: any, kind: 'movie' | 'show' = 'movie') => {
@@ -108,12 +109,13 @@ export const getWebBrowse = async (request: FastifyRequest, reply: FastifyReply)
     let items: any[] = [];
     let total = 0;
 
+    const showFilter = { ...filter, ...excludeWebSeries };
     if (fetchBoth) {
       const [movies, shows, movieCount, showCount] = await Promise.all([
         MovieModel.find(filter).sort(sort).skip(skip).limit(limit).select(selectFields).populate('genres', 'name').lean(),
-        TVShowModel.find(filter).sort(sort).skip(skip).limit(limit).select(selectFields).populate('genres', 'name').lean(),
+        TVShowModel.find(showFilter).sort(sort).skip(skip).limit(limit).select(selectFields).populate('genres', 'name').lean(),
         MovieModel.countDocuments(filter),
-        TVShowModel.countDocuments(filter),
+        TVShowModel.countDocuments(showFilter),
       ]);
       total = movieCount + showCount;
       const sortKey = Object.keys(sort)[0] || 'createdAt';
@@ -130,9 +132,10 @@ export const getWebBrowse = async (request: FastifyRequest, reply: FastifyReply)
       }).slice(0, limit);
     } else {
       const Model: any = isShowQuery ? TVShowModel : MovieModel;
+      const modelFilter = isShowQuery ? showFilter : filter;
       const [rawItems, count] = await Promise.all([
-        Model.find(filter).sort(sort).skip(skip).limit(limit).select(selectFields).populate('genres', 'name').lean(),
-        Model.countDocuments(filter)
+        Model.find(modelFilter).sort(sort).skip(skip).limit(limit).select(selectFields).populate('genres', 'name').lean(),
+        Model.countDocuments(modelFilter)
       ]);
       total = count;
       items = rawItems.map((item: any) => mapContentItem(item, isShowQuery ? 'show' : 'movie'));

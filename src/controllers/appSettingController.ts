@@ -59,7 +59,7 @@ export const getAppSettings = async (request: FastifyRequest, reply: FastifyRepl
           const channels = await LiveChannelModel.find().lean();
           updatedItem.availableItems = channels.map((c: any) => c.name);
         } else if (updatedItem.id === 'popular-categories') {
-          const categories = await CategoryModel.find().lean();
+          const categories = await CategoryModel.find({ scope: { $ne: 'shots' } }).lean();
           updatedItem.availableItems = categories.map((c: any) => c.name);
         }
       }
@@ -189,10 +189,14 @@ export const getHomeTabs = async (request: FastifyRequest, reply: FastifyReply) 
     const appSetting = await AppSettingModel.findOne({ key: 'home-tabs-config' });
     let tabs: any[] = appSetting?.value || [
       { id: 'movie', name: 'Movies' },
-      { id: 'webseries', name: 'Web Series' }
+      { id: 'webseries', name: 'Web Series' },
+      { id: 'verticalseries', name: 'Shorts' }
     ];
     if (!tabs.find((t: any) => t.id === 'webseries')) {
       tabs.push({ id: 'webseries', name: 'Web Series' });
+    }
+    if (!tabs.find((t: any) => t.id === 'verticalseries')) {
+      tabs.push({ id: 'verticalseries', name: 'Shorts' });
     }
     return reply.send({ success: true, data: tabs });
   } catch (error: any) {

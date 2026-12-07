@@ -47,6 +47,7 @@ export const getAllTVShows = async (request: FastifyRequest, reply: FastifyReply
       featured?: string;
       trending?: string;
       year?: string;
+      contentType?: string;
     };
 
     const page = Math.max(1, Number(query.page || 1));
@@ -54,6 +55,10 @@ export const getAllTVShows = async (request: FastifyRequest, reply: FastifyReply
     const skip = (page - 1) * limit;
 
     const filter: any = {};
+
+    // Web series (vertical) live in the same collection; keep them out of the TV show list
+    // unless they are asked for explicitly (the /web-series routes do that).
+    filter.contentType = query.contentType === 'webSeries' ? 'webSeries' : { $ne: 'webSeries' };
 
     if (query.status) filter.status = query.status;
     if (query.featured === 'true') filter.featured = true;
@@ -90,9 +95,19 @@ export const getAllTVShows = async (request: FastifyRequest, reply: FastifyReply
       TVShowModel.countDocuments(filter),
     ]);
 
+    let episodeCounts = new Map<string, number>();
+    if (query.contentType === 'webSeries' && tvShows.length) {
+      const rows = await EpisodeModel.aggregate([
+        { $match: { tvShowId: { $in: tvShows.map((t) => t._id) } } },
+        { $group: { _id: '$tvShowId', count: { $sum: 1 } } },
+      ]);
+      episodeCounts = new Map(rows.map((r: any) => [String(r._id), r.count as number]));
+    }
+
     const tvShowsWithId = tvShows.map((tvShow) => ({
       ...tvShow,
       id: tvShow._id?.toString(),
+      ...(query.contentType === 'webSeries' ? { episodeCount: episodeCounts.get(String(tvShow._id)) || 0 } : {}),
     }));
 
     return reply.send({
