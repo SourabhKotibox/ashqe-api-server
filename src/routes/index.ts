@@ -32,6 +32,7 @@ import likeRoutes from './like';
 import watchRoutes from './watch';
 import shareRoutes from './share';
 import wishlistRoutes from './wishlist';
+import shortsUserRoutes from './shortsUser';
 import appProfileRoutes from './appProfile';
 import downloadRoutes from './download';
 import webDownloadRoutes from './webDownload';
@@ -139,6 +140,7 @@ const router: FastifyPluginAsync = async (fastify) => {
 
   // Wishlist route
   fastify.register(wishlistRoutes, { prefix: '/app' });
+  fastify.register(shortsUserRoutes, { prefix: '/app/web-series' });
 
   // App Profile / Settings route
   fastify.register(appProfileRoutes, { prefix: '/app' });

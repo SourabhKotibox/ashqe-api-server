@@ -13,7 +13,8 @@ import {
 
 // Helper: try to extract userId from JWT (optional auth)
 import { extractOptionalUser } from '../lib/jwtHelper';
-import { excludeWebSeries } from '../lib/webSeriesScope';
+import { excludeWebSeries, onlyWebSeries } from '../lib/webSeriesScope';
+import { EpisodeModel } from '../models/Episode';
 
 const getOptionalUserId = (request: FastifyRequest): string | null => {
   return extractOptionalUser(request)?.userId || null;
@@ -193,10 +194,41 @@ export const getSearchPage = async (request: FastifyRequest, reply: FastifyReply
       ...matchedShows.map(s => mapSearchItem(s, userPlan, 'tvShow'))
     ];
 
+    // Shorts (vertical series): kept in their own list so regular result
+    // rendering is unchanged. Matches series fields, genres, or an episode title.
+    let shorts: any[] = [];
+    if (!isMovieSearch) {
+      const episodeHits: any[] = await EpisodeModel.find({ title: regex, processingStatus: 'ready' })
+        .select('tvShowId title')
+        .limit(60)
+        .lean();
+      const hitByShow = new Map<string, string>();
+      for (const e of episodeHits) {
+        if (!hitByShow.has(String(e.tvShowId))) hitByShow.set(String(e.tvShowId), e.title);
+      }
+      const shortOr: any[] = [...queryOptions];
+      if (hitByShow.size) shortOr.push({ _id: { $in: [...hitByShow.keys()] } });
+      const shortRows: any[] = await TVShowModel.find({
+        status: 'published',
+        ...onlyWebSeries,
+        $or: shortOr,
+      })
+        .sort({ views: -1, createdAt: -1 })
+        .limit(20)
+        .lean();
+      shorts = shortRows.map((s) => ({
+        ...mapSearchItem(s, userPlan, 'webSeries'),
+        isShort: true,
+        contentType: 'webSeries',
+        orientation: s.orientation || 'portrait',
+        matchedEpisodeTitle: hitByShow.get(s._id.toString()) || null,
+      }));
+    }
+
     // Sort search results by views/popularity
     results.sort((a, b) => b.views - a.views);
 
-    if (results.length === 0) {
+    if (results.length === 0 && shorts.length === 0) {
       const recommendations = await getRecommendations(preferredLanguage, userPlan);
       return reply.send({
         success: true,
@@ -213,7 +245,8 @@ export const getSearchPage = async (request: FastifyRequest, reply: FastifyReply
       success: true,
       data: {
         isQueryEmpty: false,
-        results
+        results,
+        shorts
       }
     });
 

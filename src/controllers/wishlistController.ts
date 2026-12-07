@@ -94,12 +94,12 @@ export const getWishlist = async (request: FastifyRequest, reply: FastifyReply) 
     const profileId = query.profileId || null;
 
     const [wishlistItems, total] = await Promise.all([
-      UserWishlistModel.find({ userId: userObjectId, profileId })
+      UserWishlistModel.find({ userId: userObjectId, profileId, contentModelType: { $ne: 'Episode' } })
         .sort({ createdAt: -1 })
         .skip(skip)
         .limit(limit)
         .lean(),
-      UserWishlistModel.countDocuments({ userId: userObjectId, profileId }),
+      UserWishlistModel.countDocuments({ userId: userObjectId, profileId, contentModelType: { $ne: 'Episode' } }),
     ]);
 
     // Fetch actual content for the wishlist items

@@ -3,6 +3,8 @@ import mongoose from 'mongoose';
 import { TVShowModel } from '../models/TVShow';
 import { EpisodeModel } from '../models/Episode';
 import { BannerModel } from '../models/Banner';
+import { UserLikeModel } from '../models/UserLike';
+import { UserWishlistModel } from '../models/UserWishlist';
 import { CategoryModel } from '../models/Category';
 import { logger } from '../lib/logger';
 import { buildShareUrl } from '../lib/config';
@@ -107,7 +109,25 @@ const mapSeries = (s: any, resolve: UrlResolver, userPlan: string, episodeCount 
   };
 };
 
-const mapEpisode = (ep: any, series: any, resolve: UrlResolver, userPlan: string) => {
+type ViewerFlags = { liked: Set<string>; saved: Set<string> };
+
+/** Which of these episodes the (optional) logged-in viewer liked / saved. */
+export const viewerEpisodeFlags = async (request: FastifyRequest, episodeIds: any[]): Promise<ViewerFlags> => {
+  const empty: ViewerFlags = { liked: new Set(), saved: new Set() };
+  const userId = extractOptionalUser(request)?.userId;
+  if (!userId || !mongoose.Types.ObjectId.isValid(userId) || !episodeIds.length) return empty;
+  const uid = new mongoose.Types.ObjectId(userId);
+  const [likes, saves] = await Promise.all([
+    UserLikeModel.find({ userId: uid, contentId: { $in: episodeIds }, contentModelType: 'Episode' }).select('contentId').lean(),
+    UserWishlistModel.find({ userId: uid, contentId: { $in: episodeIds }, contentModelType: 'Episode' }).select('contentId').lean(),
+  ]);
+  return {
+    liked: new Set(likes.map((l: any) => l.contentId.toString())),
+    saved: new Set(saves.map((l: any) => l.contentId.toString())),
+  };
+};
+
+const mapEpisode = (ep: any, series: any, resolve: UrlResolver, userPlan: string, flags?: ViewerFlags) => {
   const unlocked = !!ep.isFree || canAccessContent(series.planRequired || 'free', userPlan);
   const url = resolve(playableUrl(ep));
   return {
@@ -125,6 +145,9 @@ const mapEpisode = (ep: any, series: any, resolve: UrlResolver, userPlan: string
     processingStatus: ep.processingStatus || 'ready',
     videoUrl: unlocked ? url : null,
     hlsUrl: unlocked ? url : null,
+    likeCount: Math.max(0, ep.likes || 0),
+    isLiked: flags?.liked.has(ep._id.toString()) ?? false,
+    isSaved: flags?.saved.has(ep._id.toString()) ?? false,
   };
 };
 
@@ -195,6 +218,7 @@ export const getWebSeriesFeed = async (request: FastifyRequest, reply: FastifyRe
       ]),
     ]);
     const firstBySeries = new Map(firstEpisodes.map((r: any) => [r._id.toString(), r.ep]));
+    const flags = await viewerEpisodeFlags(request, firstEpisodes.map((r: any) => r.ep._id));
 
     const data = rows
       .map((s: any) => {
@@ -202,7 +226,7 @@ export const getWebSeriesFeed = async (request: FastifyRequest, reply: FastifyRe
         if (!first) return null; // nothing playable yet
         return {
           ...mapSeries(s, resolve, userPlan, counts.get(s._id.toString()) || 0),
-          firstEpisode: mapEpisode(first, s, resolve, userPlan),
+          firstEpisode: mapEpisode(first, s, resolve, userPlan, flags),
         };
       })
       .filter(Boolean);
@@ -238,11 +262,12 @@ export const getWebSeriesDetail = async (request: FastifyRequest, reply: Fastify
       .sort({ season: 1, episode: 1 })
       .lean();
 
+    const flags = await viewerEpisodeFlags(request, episodes.map((e: any) => e._id));
     return reply.send({
       success: true,
       data: {
         ...mapSeries(series, resolve, userPlan, episodes.length),
-        episodes: episodes.map((ep: any) => mapEpisode(ep, series, resolve, userPlan)),
+        episodes: episodes.map((ep: any) => mapEpisode(ep, series, resolve, userPlan, flags)),
       },
     });
   } catch (error: any) {
@@ -280,10 +305,11 @@ export const getVerticalExplore = async (request: FastifyRequest, reply: Fastify
       ]),
     ]);
     const firstBySeries = new Map(firstEpisodes.map((r: any) => [r._id.toString(), r.ep]));
+    const flags = await viewerEpisodeFlags(request, firstEpisodes.map((r: any) => r.ep._id));
 
     const items = rows.map((s: any) => {
       const first = firstBySeries.get(s._id.toString());
-      const mapped = first ? mapEpisode(first, s, resolve, userPlan) : null;
+      const mapped = first ? mapEpisode(first, s, resolve, userPlan, flags) : null;
       const trailer = resolve(s.trailerUrl) || mapped?.videoUrl || null;
       const locked = mapped ? mapped.isLocked : !canAccessContent(s.planRequired || 'free', userPlan);
       return {
