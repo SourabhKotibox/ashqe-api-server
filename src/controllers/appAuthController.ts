@@ -12,6 +12,11 @@ import { sendTemplateEmail } from '../lib/email';
 import { SettingsModel } from '../models/Settings';
 import jwt from 'jsonwebtoken';
 import { normalizePlanKey } from './subscriptionController';
+import {
+  REVIEW_TEST_VERIFICATION_ID,
+  isReviewTestOtp,
+  isReviewTestPhone,
+} from '../lib/reviewTestOtp';
 
 const messageCentralService = messageCentral;
 
@@ -125,6 +130,16 @@ export const sendOtp = async (request: FastifyRequest, reply: FastifyReply) => {
       });
     }
 
+    // Reviewer test number: no SMS is sent; return a fixed verificationId.
+    if (isReviewTestPhone(mobileNumber)) {
+      return reply.status(200).send({
+        success: true,
+        verificationId: REVIEW_TEST_VERIFICATION_ID,
+        message: 'OTP sent successfully',
+        mobileNumber,
+      });
+    }
+
     const result = await messageCentralService.sendOtp(mobileNumber);
     if (!result.success) {
       return reply.status(400).send(result);
@@ -181,7 +196,12 @@ export const verifyOtp = async (request: FastifyRequest, reply: FastifyReply) =>
       });
     }
 
-    const verifyResult = await messageCentralService.verifyOtp(verificationId, otp);
+    // Reviewer test number: accept only the configured fixed OTP, never call the SMS provider.
+    const verifyResult = isReviewTestPhone(mobileNumber)
+      ? isReviewTestOtp(otp)
+        ? { success: true, message: 'OTP verified successfully' }
+        : { success: false, message: 'Invalid or expired OTP' }
+      : await messageCentralService.verifyOtp(verificationId, otp);
     if (!verifyResult.success) {
       return reply.status(400).send({ 
         success: false, 
