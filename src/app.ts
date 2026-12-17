@@ -10,6 +10,7 @@ import { fileURLToPath } from 'url';
 import router from './routes';
 import { requestContext } from './lib/context';
 import { sendAssetLinks } from './lib/assetLinks';
+import { registerRequiredPlanHook } from './lib/requiredPlan';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -114,6 +115,9 @@ fastify.register(fastifyStatic, {
     }
   },
 });
+
+// Additive requiredPlan / requiredPlanName labels on content responses (plan badges).
+registerRequiredPlanHook(fastify);
 
 // Register all routes under /api (local + correct nginx proxy_pass without URI strip).
 fastify.register(router, { prefix: '/api' });

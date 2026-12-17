@@ -119,6 +119,8 @@ export const getSeriesDetail = async (request: FastifyRequest, reply: FastifyRep
         rating: r.rating || null,
         genres: (r.genres || []).map((g: any) => g?.name || g),
         contentType: r.contentType,
+        planRequired: r.planRequired || 'free',
+        contentPlan: r.planRequired || 'free',
       }));
     }
 

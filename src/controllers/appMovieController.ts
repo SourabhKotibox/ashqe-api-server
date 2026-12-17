@@ -127,6 +127,8 @@ export const getMovieDetail = async (request: FastifyRequest, reply: FastifyRepl
         rating: r.rating || null,
         genres: (r.genres || []).map((g: any) => g?.name || g),
         type: 'movie',
+        planRequired: r.planRequired || 'free',
+        contentPlan: r.planRequired || 'free',
       }));
     }
 
