@@ -18,12 +18,12 @@ const emptyCounts = () => ({
 
 const mapRecent = (
   row: { _id: Types.ObjectId; title: string; status: string; views?: number; updatedAt: Date; rejectionReason?: string },
-  type: 'movie' | 'tvShow'
+  type: 'movie' | 'tvShow' | 'verticalSeries'
 ) => {
   const item: {
     id: string;
     title: string;
-    type: 'movie' | 'tvShow';
+    type: 'movie' | 'tvShow' | 'verticalSeries';
     status: string;
     views: number;
     updatedAt: Date;
@@ -82,13 +82,13 @@ export const getCreatorDashboard = async (request: FastifyRequest, reply: Fastif
       TVShowModel.find({ createdBy: ownerId })
         .sort({ updatedAt: -1 })
         .limit(8)
-        .select('title status views updatedAt createdAt rejectionReason')
+        .select('title status views updatedAt createdAt rejectionReason contentType')
         .lean(),
     ]);
 
     const recentSubmissions = [
       ...recentMovies.map((row) => mapRecent(row, 'movie')),
-      ...recentShows.map((row) => mapRecent(row, 'tvShow')),
+      ...recentShows.map((row) => mapRecent(row, (row as any).contentType === 'webSeries' ? 'verticalSeries' : 'tvShow')),
     ]
       .sort((a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime())
       .slice(0, 8);

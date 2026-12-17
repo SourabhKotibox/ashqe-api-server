@@ -288,6 +288,10 @@ export const updateTVShow = async (request: FastifyRequest, reply: FastifyReply)
     }
     delete body.createdBy;
     if (isInfluencerRequest(request)) {
+      // A series keeps the catalog it was created in: creators cannot move a title
+      // between regular web series and vertical series (or flip its orientation).
+      delete body.contentType;
+      delete body.orientation;
       delete body.approvedBy;
       delete body.approvedAt;
       delete body.rejectedBy;

@@ -83,6 +83,7 @@ export const CREATOR_SIDEBAR_SECTIONS = [
   'mediaLibrary',
   'movies',
   'tvShows',
+  'verticalSeries',
   'languages',
   'genres',
   'actors',
@@ -301,6 +302,16 @@ const qualityUrls = (value: unknown): string[] => {
     .map((entry) => videoText((entry as { url?: unknown })?.url))
     .filter(Boolean)
     .sort();
+};
+
+/** Staff-only admin areas (e.g. Shorts page banners/categories) that creators must not reach. */
+export const denyInfluencerStaffOnly = (request: FastifyRequest, reply: FastifyReply): boolean => {
+  if (!isInfluencerRequest(request)) return false;
+  reply.status(403).send({
+    success: false,
+    error: 'Creators cannot manage this section.',
+  });
+  return true;
 };
 
 export const denyInfluencerContentDelete = (request: FastifyRequest, reply: FastifyReply): boolean => {

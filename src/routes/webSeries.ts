@@ -1,4 +1,4 @@
-import type { FastifyPluginAsync, FastifyRequest } from 'fastify';
+import type { FastifyPluginAsync, FastifyReply, FastifyRequest } from 'fastify';
 import {
   getAllTVShows,
   getTVShowById,
@@ -31,6 +31,7 @@ import {
   updateShotsCategory,
 } from '../controllers/shotsController';
 import { requirePermission } from '../middlewares/rbac';
+import { denyInfluencerStaffOnly } from '../lib/creatorAccess';
 
 /**
  * Admin routes for vertical web series (Manch24-style short dramas).
@@ -68,15 +69,23 @@ const webSeries: FastifyPluginAsync = async (fastify) => {
   fastify.delete('/episodes/:id', { ...del, ...webSeriesEpisodes }, deleteEpisode);
   fastify.patch('/episodes/:id/lock', { ...edit, ...webSeriesEpisodes }, toggleEpisodeLock);
 
-  // Shorts page: banners + categories (tvShows permissions, same module)
-  fastify.get('/shots/banners', view, listShotsBanners);
-  fastify.post('/shots/banners', create, createShotsBanner);
-  fastify.put('/shots/banners/:id', edit, updateShotsBanner);
-  fastify.delete('/shots/banners/:id', del, deleteShotsBanner);
-  fastify.get('/shots/categories', view, listShotsCategories);
-  fastify.post('/shots/categories', create, createShotsCategory);
-  fastify.put('/shots/categories/:id', edit, updateShotsCategory);
-  fastify.delete('/shots/categories/:id', del, deleteShotsCategory);
+  // Shorts page: banners + categories (tvShows permissions, same module).
+  // Staff only: creators share the tvShows module but must not curate the Shorts page.
+  const staffOnly = async (request: FastifyRequest, reply: FastifyReply) => {
+    denyInfluencerStaffOnly(request, reply);
+  };
+  const staffView = { onRequest: [requirePermission('tvShows', 'canView'), staffOnly] };
+  const staffCreate = { onRequest: [requirePermission('tvShows', 'canCreate'), staffOnly] };
+  const staffEdit = { onRequest: [requirePermission('tvShows', 'canEdit'), staffOnly] };
+  const staffDel = { onRequest: [requirePermission('tvShows', 'canDelete'), staffOnly] };
+  fastify.get('/shots/banners', staffView, listShotsBanners);
+  fastify.post('/shots/banners', staffCreate, createShotsBanner);
+  fastify.put('/shots/banners/:id', staffEdit, updateShotsBanner);
+  fastify.delete('/shots/banners/:id', staffDel, deleteShotsBanner);
+  fastify.get('/shots/categories', staffView, listShotsCategories);
+  fastify.post('/shots/categories', staffCreate, createShotsCategory);
+  fastify.put('/shots/categories/:id', staffEdit, updateShotsCategory);
+  fastify.delete('/shots/categories/:id', staffDel, deleteShotsCategory);
 
   // Series
   fastify.get('/', { ...view, preHandler: forceWebSeriesQuery }, getAllTVShows);

@@ -15,6 +15,7 @@ const CREATOR_SECTIONS = [
   'mediaLibrary',
   'movies',
   'tvShows',
+  'verticalSeries',
   'languages',
   'genres',
   'actors',
